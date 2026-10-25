@@ -574,6 +574,42 @@ fn sysex_event(p: &[u8]) -> Event {
     Event::Other
 }
 
+/// The events the file reader makes of a SysEx message, for a host that gets the
+/// bytes live: GS drum part and GS reset, GM System On and Off, and MIDI Tuning
+/// Standard scale/octave, single-note and bulk tuning. `data` is the message after
+/// its `F0`, as a file stores it, with or without the closing `F7`; a leading `F0`
+/// is skipped. `port` (0..16) is the port whose channels a drum-part or
+/// scale/octave message addresses, as FF 21 sets it in a file. The events are
+/// appended to `out`, all meant for the same frame, in the reader's order; a message
+/// that changes nothing gives one `Event::Other`.
+pub fn sysex_to_events(data: &[u8], port: u8, out: &mut Vec<Event>) {
+    let data = data.strip_prefix(&[0xF0]).unwrap_or(data);
+    let port_base = (port % PORTS) << 4;
+    // What the reader keeps of a message: its head, or more of a key-tuning one.
+    let head = &data[..data.len().min(SYSEX_HEAD)];
+    let message = if data.len() > head.len() && mts::is_key_tuning(head) {
+        &data[..data.len().min(mts::KEYS_MESSAGE_MAX)]
+    } else {
+        head
+    };
+    let burst = match mts::parse(message) {
+        Some(msg) => Some(Burst::Scale { msg, at: 0 }),
+        None => mts::parse_keys(message).map(|msg| Burst::Keys { msg, at: 0 }),
+    };
+    if let Some(mut b) = burst {
+        let before = out.len();
+        out.extend(std::iter::from_fn(|| b.next(port_base)));
+        if out.len() == before {
+            out.push(Event::Other);
+        }
+        return;
+    }
+    out.push(match sysex_event(head) {
+        Event::DrumPart { ch, map } => Event::DrumPart { ch: port_base | ch, map },
+        e => e,
+    });
+}
+
 /// How much of a file `uses_extended_keys` reads, so that asking costs a \[30\]
 const EXTENDED_PER_TRACK: u64 = 128 * 1024;
 const EXTENDED_TRACKS: usize = 1024;
@@ -1658,5 +1694,82 @@ mod tests {
         }
         assert_eq!(s.bytes_read(), total);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// `sysex_to_events` gives what the reader gives for the same bytes in a file,
+    /// on any port, with or without the closing F7.
+    #[test]
+    fn sysex_to_events_is_what_the_reader_makes_of_a_file() {
+        let dir = std::env::temp_dir().join("kestrel_midi_sysex_live");
+        std::fs::create_dir_all(&dir).unwrap();
+        let triple = |semis: f64| {
+            let v = (semis * 16384.0).round() as u32;
+            [(v >> 14) as u8, ((v >> 7) & 0x7F) as u8, (v & 0x7F) as u8]
+        };
+        let mut scale = vec![0x7F, 0x7F, 0x08, 0x09, 0x02, 0x00, 0x05];
+        for pc in 0..12i32 {
+            let v = (8192.0 + (pc as f64 * 3.0 - 10.0) * 8192.0 / 100.0).round() as i32;
+            scale.extend([(v >> 7) as u8, (v & 0x7F) as u8]);
+        }
+        let mut scale1 = vec![0x7E, 0x7F, 0x08, 0x08, 0x00, 0x00, 0x03];
+        scale1.extend((0..12u8).map(|pc| 60 + pc));
+        let mut single = vec![0x7F, 0x7F, 0x08, 0x02, 3, 30];
+        for i in 0..30u8 {
+            single.push(60 + i);
+            single.extend(triple(60.5 + i as f64));
+        }
+        let mut dump = vec![0x7E, 0x7F, 0x08, 0x01, 9];
+        dump.extend(std::iter::repeat_n(b'n', 16));
+        for k in 0..128u8 {
+            dump.extend(triple(if k == 60 { 59.5 } else { k as f64 }));
+        }
+        dump.push(0x12);
+        let bodies: Vec<(&str, Vec<u8>)> = vec![
+            ("GS reset", vec![0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0x7F, 0x00, 0x41]),
+            ("GM System On", vec![0x7E, 0x7F, 0x09, 0x01]),
+            ("GM System Off", vec![0x7E, 0x7F, 0x09, 0x02]),
+            ("GS drum part 11", vec![0x41, 0x10, 0x42, 0x12, 0x40, 0x1A, 0x15, 0x02, 0x0F]),
+            ("GS drum part 10 off", vec![0x41, 0x10, 0x42, 0x12, 0x40, 0x10, 0x15, 0x00, 0x1B]),
+            ("scale/octave, two bytes", scale),
+            ("scale/octave, one byte", scale1),
+            ("single-note change past the head", single),
+            ("bulk dump", dump),
+            ("something else", vec![0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00]),
+        ];
+        for (what, body) in &bodies {
+            for port in [0u8, 2, 15] {
+                let mut msg = vec![0xF0];
+                let n = body.len() + 1;
+                if n >= 128 {
+                    msg.push(0x80 | (n >> 7) as u8);
+                }
+                msg.push((n & 0x7F) as u8);
+                msg.extend(body);
+                msg.push(0xF7);
+                let mut w = MidiWriter::new(480);
+                // Something after, so the end of the track is not at tick 5 too.
+                w.raw_track(vec![(0, MidiWriter::port_event(port)), (5, msg), (10, vec![0xB0, 3, 0])]);
+                let path = dir.join("sysex.mid");
+                w.save(&path).unwrap();
+                let mut s = MidiStream::open(&path).unwrap();
+                let mut want = Vec::new();
+                while let Some((tick, e)) = s.next() {
+                    if tick == 5 {
+                        want.push(e);
+                    }
+                }
+                let with_end = [&body[..], &[0xF7]].concat();
+                let with_f0 = [&[0xF0], &with_end[..]].concat();
+                for data in [&body[..], &with_end[..], &with_f0[..]] {
+                    let mut got = Vec::new();
+                    sysex_to_events(data, port, &mut got);
+                    assert_eq!(got, want, "{what}, port {port}, {} bytes", data.len());
+                }
+                assert!(!want.is_empty(), "{what}");
+                if *what != "something else" {
+                    assert!(want.iter().all(|e| *e != Event::Other), "{what}: {want:?}");
+                }
+            }
+        }
     }
 }

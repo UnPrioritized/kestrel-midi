@@ -27,14 +27,21 @@ crate-type = ["rlib"]
 # downloadable zips are: `cargo build --release`. For dev mode,
 # `cargo build --release --features dev`. Both render identically at the same
 # settings.
-default = []
+#
+# `cli` is the binary's own dependencies; a host using only the library builds
+# with `default-features = false`. `dx12-dxc` is wgpu's `static-dxc`, without
+# which an x64 Windows build leaves DX12 out and renders on Vulkan.
+default = ["cli", "dx12-dxc"]
 dev = []
+cli = ["dep:clap", "dep:crossterm", "dep:env_logger", "dep:rfd", "dep:unicode-width", "dep:winresource"]
+dx12-dxc = ["wgpu/static-dxc"]
 
 [[bin]]
 name = "kestrel"
 # A directory so the guided terminal UI can live beside the command line as
 # modules of the binary, not of the library.
 path = "src/bin/kestrel/main.rs"
+required-features = ["cli"]
 
 [dependencies]
 anyhow = "1"
@@ -45,13 +52,13 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # FLAC-compressed samples. The only decoder here that is not hand-written:
 # see the note at the top of `src/wav.rs`.
 claxon = "0.4"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
 # Colour, cursor control and key events for the guided renderer.
-crossterm = "0.29"
+crossterm = { version = "0.29", optional = true }
 # Track names that are not UTF-8, such as Shift-JIS, which black MIDI is full
 # of: shown in the guided renderer and put in a stem's file name.
 encoding_rs = "0.8"
-env_logger = "0.11"
+env_logger = { version = "0.11", optional = true }
 # Free space on the drive a per-track render writes its stems to, checked
 # before it starts. The only alternative is a raw system call.
 fs4 = "0.13"
@@ -61,7 +68,7 @@ memory-stats = "1.2"
 pollster = "0.4"
 # Native file and folder pickers. On Linux the desktop portal is used rather
 # than GTK, so building needs no system libraries.
-rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"], optional = true }
 # The progress feed. `session`'s snapshots and events derive `Serialize`, so a
 # Rust front end can serialise them however it likes, and `--progress json`
 # writes them as JSON lines and reads control messages the same way.
@@ -69,11 +76,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Display width of a file name, which is not its length in chars: black MIDI
 # titles are often Japanese, and a panel padded by char count breaks on them.
-unicode-width = "0.2"
-# `static-dxc` links Microsoft's DXC into the executable for the DX12 backend,
-# on Windows x64 only; the build downloads its prebuilt library. wgpu's default,
-# FXC, cannot compile these shaders.
-wgpu = { version = "27", features = ["static-dxc"] }
+unicode-width = { version = "0.2", optional = true }
+# `static-dxc`, through the `dx12-dxc` feature, links Microsoft's DXC into the
+# executable for the DX12 backend, on Windows x64 only; the build downloads its
+# prebuilt library. wgpu's default, FXC, cannot compile these shaders.
+wgpu = "27"
 
 # Two users, the only two modules with `unsafe` besides the GPU buffer
 # mapping: the VRAM fetcher, `src/gpu/vram.rs` (DXGI for an adapter's memory
@@ -90,7 +97,7 @@ windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Dx
 # information is one more thing antivirus heuristics count against it. It
 # needs the Windows SDK's resource compiler, which the MSVC toolchain brings.
 [target.'cfg(windows)'.build-dependencies]
-winresource = "0.1"
+winresource = { version = "0.1", optional = true }
 
 [profile.release]
 opt-level = 3

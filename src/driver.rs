@@ -8,7 +8,7 @@ use crate::backend::Backend;
 use crate::bank::{Bank, ParamMod, PreviewLayer, VoiceSpawn};
 use crate::config::{AdmitRule, Config};
 use crate::limiter::OutputStage;
-use crate::midi::{Event, MidiStream, TempoClock, TrackSelection, CHANNELS};
+use crate::midi::{Division, Event, MidiStream, TempoClock, TrackSelection, CHANNELS};
 use crate::fixed::bend_factor;
 use crate::porta::{self, Glide};
 use crate::snap::{Dec, Enc};
@@ -18,6 +18,7 @@ use anyhow::{bail, Context, Result};
 
 /// Time strata a saturated block is cut into before ranking admission. \[2\]
 const ADMIT_STRATA: usize = 64;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -489,6 +490,13 @@ struct InFlight {
     had_deferred: bool,
 }
 
+/// Where a render's events come from.
+enum Source {
+    File(MidiStream),
+    /// Pushed by the host as (absolute output frame, event), frames non-decreasing.
+    Live(VecDeque<(u64, Event)>),
+}
+
 pub struct Driver {
     phase_bank: Arc<crate::phase::PhaseBank>,
     note_ticks: Vec<u64>,
@@ -506,7 +514,7 @@ pub struct Driver {
     tuning_sel: [u16; CHANNELS],
     cfg: Config,
     bank: Arc<Bank>,
-    stream: MidiStream,
+    source: Source,
     clock: TempoClock,
     gates: GateTable,
     chan: ChannelTable,
@@ -631,7 +639,7 @@ impl Driver {
     pub(crate) fn open_prepared(cfg: &Config, bank: Arc<Bank>, midi: impl AsRef<Path>,
         phase_bank: Arc<crate::phase::PhaseBank>) -> Result<Self> {
         cfg.validate()?;
-        Self::from_stream(cfg, bank, MidiStream::open_keys(midi, cfg.edo31)?, phase_bank)
+        Self::from_source(cfg, bank, Source::File(MidiStream::open_keys(midi, cfg.edo31)?), phase_bank)
     }
 
     /// Render the tracks `sel` names, alone: the per-track path. See \[73\]
@@ -643,13 +651,34 @@ impl Driver {
     pub(crate) fn open_tracks_prepared(cfg: &Config, bank: Arc<Bank>, midi: impl AsRef<Path>,
         sel: &TrackSelection, phase_bank: Arc<crate::phase::PhaseBank>) -> Result<Self> {
         cfg.validate()?;
-        Self::from_stream(cfg, bank, MidiStream::open_tracks_keys(midi, sel, cfg.edo31)?, phase_bank)
+        Self::from_source(cfg, bank, Source::File(MidiStream::open_tracks_keys(midi, sel, cfg.edo31)?), phase_bank)
     }
 
-    fn from_stream(cfg: &Config, bank: Arc<Bank>, stream: MidiStream,
+    /// A render with no file: events are pushed with `push`, and audio is pulled
+    /// a block at a time with `render_live`. There is no end: an empty queue only
+    /// means nothing has been pushed yet.
+    pub fn live(cfg: &Config, bank: Arc<Bank>) -> Result<Self> {
+        cfg.validate()?;
+        if cfg.phase.active() {
+            bail!("a live render cannot use analytic phase: its angles come from each note's MIDI tick, and live events have none");
+        }
+        if cfg.edo31 {
+            bail!("a live render cannot play the 31-EDO template: it reads note keys over 127 from the file, which a live event cannot carry");
+        }
+        let phase = crate::phase::PhaseBank::prepare(&bank, &cfg.phase)?;
+        Self::from_source(cfg, bank, Source::Live(VecDeque::new()), phase)
+    }
+
+    fn from_source(cfg: &Config, bank: Arc<Bank>, source: Source,
         phase_bank: Arc<crate::phase::PhaseBank>) -> Result<Self> {
-        let clock = TempoClock::new(stream.division, cfg.sample_rate);
-        let hold_frame = stream.end_frame(cfg.sample_rate);
+        let (clock, hold_frame) = match &source {
+            Source::File(stream) => (
+                TempoClock::new(stream.division, cfg.sample_rate),
+                stream.end_frame(cfg.sample_rate),
+            ),
+            // Never read: live events come already in frames.
+            Source::Live(_) => (TempoClock::new(Division::Ppq(480), cfg.sample_rate), None),
+        };
 
         let mut d = Driver {
             hold_frame,
@@ -665,7 +694,7 @@ impl Driver {
             tuning_sel: [0; CHANNELS],
             cfg: cfg.clone(),
             bank,
-            stream,
+            source,
             clock,
             gates: GateTable::new(cfg),
             chan: ChannelTable::new(cfg),
@@ -825,13 +854,75 @@ impl Driver {
         }
     }
 
+    /// The file's tracks; 0 for a live render.
     pub fn track_count(&self) -> u16 {
-        self.stream.track_count
+        match &self.source {
+            Source::File(stream) => stream.track_count,
+            Source::Live(_) => 0,
+        }
     }
 
     /// Track data decoded so far and the file's total, in bytes. See \[80\]
     pub fn input_bytes(&self) -> (u64, u64) {
-        (self.stream.bytes_read(), self.stream.bytes_total())
+        match &self.source {
+            Source::File(stream) => (stream.bytes_read(), stream.bytes_total()),
+            Source::Live(_) => (0, 0),
+        }
+    }
+
+    /// Queue an event for a live render at an absolute output frame, counted from
+    /// frame 0 of this driver: block k covers `k * block_frames .. (k + 1) *
+    /// block_frames`. Push in non-decreasing frame order; an event pushed with an
+    /// earlier frame than the one queued before it is moved up to that one's, so
+    /// the order is kept. A frame the render has passed plays at the start of the
+    /// next block. Does nothing on a driver that renders a file.
+    pub fn push(&mut self, frame: u64, ev: Event) {
+        if let Source::Live(queue) = &mut self.source {
+            let frame = queue.back().map_or(frame, |&(last, _)| frame.max(last));
+            queue.push_back((frame, ev));
+        }
+    }
+
+    /// Absolute frame where the block `render_live` renders next starts.
+    pub fn next_frame(&self) -> u64 {
+        self.block_index * self.cfg.block_frames as u64
+    }
+
+    /// Whether this driver was made by `Driver::live`.
+    pub fn is_live(&self) -> bool {
+        matches!(self.source, Source::Live(_))
+    }
+
+    /// Prepare, submit and finish exactly one block of a live render, with no
+    /// look-ahead: everything pushed with a frame below the block's end is in it.
+    /// `out` is `cfg.block_samples()` long, interleaved stereo.
+    pub fn render_live(&mut self, backend: &mut dyn Backend, out: &mut [f32]) -> Result<()> {
+        if !self.is_live() {
+            bail!("render_live needs a driver made by Driver::live");
+        }
+        if out.len() != self.cfg.block_samples() {
+            bail!(
+                "output block is {} samples, expected {}",
+                out.len(),
+                self.cfg.block_samples()
+            );
+        }
+        // As at a held block boundary: `submit_block` prepares the block itself,
+        // after the last one is off the device.
+        self.primed = false;
+        self.submit_block(backend)?;
+        self.finish_block(backend, out)?;
+        Ok(())
+    }
+
+    /// The next event of a file, or of a live queue if it falls before `block_end`.
+    #[inline]
+    fn next_event(&mut self, block_end: u64) -> Option<(u64, Event)> {
+        match &mut self.source {
+            Source::File(stream) => stream.next(),
+            Source::Live(queue) if queue.front()?.0 < block_end => queue.pop_front(),
+            Source::Live(_) => None,
+        }
     }
 
     /// Measure each block's queued and admitted energy into \[81\]
@@ -915,38 +1006,52 @@ impl Driver {
         }
 
         // Drain events belonging to this block.
-        loop {
-            let (tick, ev) = match self.pending.take() {
-                Some(p) => p,
-                None => match self.stream.next() {
+        if self.is_live() {
+            // A live event's frame stands in for its tick, which only analytic
+            // phase reads, and a live render has none.
+            while let Some((frame, ev)) = self.next_event(block_end) {
+                if let Event::Tempo(_) = ev {
+                    continue;
+                }
+                let rel = frame.saturating_sub(block_start) as u32;
+                let rel = rel.min(self.cfg.block_frames - 1);
+                self.stats.events += 1;
+                self.handle_event(ev, frame, rel, block_start);
+            }
+        } else {
+            loop {
+                let (tick, ev) = match self.pending.take() {
                     Some(p) => p,
-                    None => {
-                        if self.hold_frame.is_some_and(|f| f >= block_end) {
+                    None => match self.next_event(block_end) {
+                        Some(p) => p,
+                        None => {
+                            if self.hold_frame.is_some_and(|f| f >= block_end) {
+                                break;
+                            }
+                            self.stream_done = true;
                             break;
                         }
-                        self.stream_done = true;
-                        break;
-                    }
-                },
-            };
+                    },
+                };
 
-            if let Event::Tempo(us) = ev {
-                // [87]
-                self.clock.set_tempo(tick, us);
+                if let Event::Tempo(us) = ev {
+                    // [87]
+                    self.clock.set_tempo(tick, us);
+                    self.stats.events += 1;
+                    continue;
+                }
+
+                let frame = self.clock.frame_at(tick);
+                let frame = if frame < 0.0 { 0 } else { frame as u64 };
+                if frame >= block_end {
+                    self.pending = Some((tick, ev));
+                    break;
+                }
+                let rel = frame.saturating_sub(block_start) as u32;
+                let rel = rel.min(self.cfg.block_frames - 1);
                 self.stats.events += 1;
-                continue;
+                self.handle_event(ev, tick, rel, block_start);
             }
-
-            let frame = self.clock.frame_at(tick);
-            let frame = if frame < 0.0 { 0 } else { frame as u64 };
-            if frame >= block_end {
-                self.pending = Some((tick, ev));
-                break;
-            }
-            let rel = frame.saturating_sub(block_start) as u32;
-            let rel = rel.min(self.cfg.block_frames - 1);
-            self.stats.events += 1;
-            self.handle_event(ev, tick, rel, block_start);
         }
 
         if prof {
@@ -1084,6 +1189,9 @@ impl Driver {
 
     /// The second of `next_block`'s three steps: build the next block's \[101\]
     pub fn prepare_ahead(&mut self) -> Result<()> {
+        if self.is_live() {
+            bail!("a live render has no look-ahead; render it with render_live");
+        }
         self.prepare_block()
     }
 
@@ -1921,6 +2029,9 @@ impl Driver {
 
     /// Everything this render has come to that is not rebuilt from the \[155\]
     pub fn save_state(&self, e: &mut Enc) -> Result<()> {
+        if self.is_live() {
+            bail!("a live render cannot be checkpointed");
+        }
         if !self.at_boundary() {
             bail!("a render can be saved only between blocks, with none prepared");
         }
@@ -1954,7 +2065,7 @@ impl Driver {
             preview_buf: _,
             block_first_id: _,
             // Saved.
-            stream,
+            source,
             clock,
             gates,
             chan,
@@ -2009,6 +2120,7 @@ impl Driver {
             deferred,
             stats,
         } = self;
+        let Source::File(stream) = source else { unreachable!("refused above") };
         stream.save_state(e);
         clock.save_state(e);
         gates.save_state(e);
@@ -2107,10 +2219,14 @@ impl Driver {
 
     /// Go on from a saved state: the other half of `save_state`, into a driver \[157\]
     pub fn load_state(&mut self, d: &mut Dec) -> Result<()> {
+        if self.is_live() {
+            bail!("a live render cannot be checkpointed, so it cannot go on from a saved state");
+        }
         if !self.at_boundary() || self.block_index != 0 {
             bail!("a saved state can be loaded only into a render that has not begun");
         }
-        self.stream.load_state(d).context("the MIDI stream")?;
+        let Source::File(stream) = &mut self.source else { unreachable!("refused above") };
+        stream.load_state(d).context("the MIDI stream")?;
         self.clock.load_state(d).context("the tempo clock")?;
         self.gates.load_state(d).context("the gate table")?;
         self.chan.load_state(d).context("the channel table")?;
@@ -2231,4 +2347,443 @@ impl Driver {
         self.output.peak()
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Backend;
+    use crate::gpu::GpuSynth;
+    use crate::midi::MidiWriter;
+    use std::path::PathBuf;
+
+    fn live_cfg(block_frames: u32) -> Config {
+        Config {
+            block_frames,
+            max_voices: 4096,
+            limiter: false,
+            clamp_output: false,
+            ..Config::default()
+        }
+    }
+
+    fn sine_bank(dir: &str, cfg: &Config) -> Arc<Bank> {
+        let dir = std::env::temp_dir().join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sf = dir.join("sine.sf2");
+        crate::testkit::simple_sf2(&sf, cfg.sample_rate).unwrap();
+        Arc::new(crate::load_bank(&sf, cfg).unwrap())
+    }
+
+    fn energy(b: &[f32]) -> f64 {
+        b.iter().map(|&s| s as f64 * s as f64).sum()
+    }
+
+    /// A file with something of everything a live host sends: programs, volume,
+    /// pan, sustain, bends, a sound controller, drums, a GS reset, a tempo change
+    /// and a second port. One undefined controller far past the end keeps the
+    /// file from running out inside the blocks compared.
+    fn mixed_midi(dir: &std::path::Path) -> PathBuf {
+        let mut w = MidiWriter::new(480);
+        let tempo = |us: u32| [vec![0xFF, 0x51, 0x03], us.to_be_bytes()[1..].to_vec()].concat();
+        w.raw_track(vec![(0, tempo(500_000)), (1500, tempo(400_000)), (2600, tempo(650_000))]);
+        let mut a: Vec<(u64, Vec<u8>)> = vec![
+            (0, vec![0xC0, 1]),
+            (0, vec![0xB0, 7, 100]),
+            (0, vec![0xB0, 10, 30]),
+            (0, vec![0xB1, 10, 100]),
+            (90, vec![0xB1, 64, 127]),
+            (900, vec![0xB1, 64, 0]),
+            (300, vec![0xB2, 74, 20]),
+            (1700, vec![0xB2, 74, 110]),
+            (100_000, vec![0xB0, 3, 0]),
+        ];
+        for i in 0..60u64 {
+            let t = i * 37 + (i * i) % 11;
+            let key = 48 + (i * 7 % 36) as u8;
+            a.push((t, vec![0x90, key, 40 + (i * 13 % 80) as u8]));
+            a.push((t + 40 + i * 9 % 300, vec![0x80, key, 0]));
+            a.push((t + 5, vec![0x91, key + 12, 90]));
+            a.push((t + 25, vec![0x81, key + 12, 0]));
+            a.push((t + 11, vec![0x92, 60 + (i % 24) as u8, 70]));
+            a.push((t + 30, vec![0x82, 60 + (i % 24) as u8, 0]));
+            a.push((t + 3, vec![0x99, 36 + (i % 12) as u8, 100]));
+            a.push((t + 9, vec![0x89, 36 + (i % 12) as u8, 0]));
+            a.push((t + 17, vec![0xE0, (i * 5 % 128) as u8, (32 + i % 64) as u8]));
+        }
+        // GS reset.
+        a.push((1000, vec![0xF0, 0x0A, 0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0x7F, 0x00, 0x41, 0xF7]));
+        w.raw_track(a);
+        let mut b: Vec<(u64, Vec<u8>)> = vec![(0, MidiWriter::port_event(2)), (0, vec![0xB0, 7, 80])];
+        for i in 0..30u64 {
+            b.push((i * 71, vec![0x90, 40 + (i % 30) as u8, 100]));
+            b.push((i * 71 + 120, vec![0x80, 40 + (i % 30) as u8, 0]));
+        }
+        w.raw_track(b);
+        let path = dir.join("mixed.mid");
+        w.save(&path).unwrap();
+        path
+    }
+
+    /// A file's events before frame `end`, timed in frames by the reader's own tempo clock.
+    fn file_frames(path: &std::path::Path, rate: u32, end: u64) -> Vec<(u64, Event)> {
+        let mut s = MidiStream::open(path).unwrap();
+        let mut clock = TempoClock::new(s.division, rate);
+        let mut out = Vec::new();
+        while let Some((tick, ev)) = s.next() {
+            if let Event::Tempo(us) = ev {
+                clock.set_tempo(tick, us);
+                continue;
+            }
+            let f = clock.frame_at(tick);
+            let f = if f < 0.0 { 0 } else { f as u64 };
+            if f >= end {
+                break;
+            }
+            out.push((f, ev));
+        }
+        out
+    }
+
+    /// The same events pushed live render the same bits as the file does.
+    #[test]
+    fn a_live_render_is_the_file_render_bit_for_bit() {
+        let dir = std::env::temp_dir().join("kestrel_live_equals_file");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sf = dir.join("rich.sf2");
+        crate::testkit::rich_sf2(&sf, 48_000).unwrap();
+        let midi = mixed_midi(&dir);
+        for block_frames in [128, 512] {
+            let cfg = live_cfg(block_frames);
+            let bank = Arc::new(crate::load_bank(&sf, &cfg).unwrap());
+            let events = file_frames(&midi, cfg.sample_rate, u64::MAX);
+            let blocks = (48_000 * 8 / block_frames) as u64;
+            let last = events.iter().filter(|e| !matches!(e.1, Event::Cc { num: 3, .. } | Event::Other)).map(|e| e.0).max().unwrap();
+            assert!(last < blocks * block_frames as u64 / 2, "the fixture runs past the blocks compared");
+
+            let gpu = GpuSynth::new(&cfg, bank.clone()).is_ok();
+            if !gpu {
+                eprintln!("no GPU; the GPU half skipped");
+            }
+            let make = |name: &str| -> Box<dyn Backend> {
+                match name {
+                    "cpu" => Box::new(crate::cpu::CpuSynth::new(&cfg, bank.clone())),
+                    _ => Box::new(GpuSynth::new(&cfg, bank.clone()).unwrap()),
+                }
+            };
+            for name in ["cpu", "gpu"].into_iter().take(1 + gpu as usize) {
+                let (mut fb, mut lb) = (make(name), make(name));
+                let mut file = Driver::open(&cfg, bank.clone(), &midi).unwrap();
+                let mut live = Driver::live(&cfg, bank.clone()).unwrap();
+                let n = cfg.block_samples();
+                let (mut x, mut y) = (vec![0.0f32; n], vec![0.0f32; n]);
+                let mut next = events.iter().peekable();
+                let mut heard = 0.0;
+                for k in 0..blocks {
+                    assert!(file.next_block(&mut *fb, &mut x).unwrap(), "{name}: the file ended at block {k}");
+                    assert_eq!(live.next_frame(), k * block_frames as u64);
+                    while let Some(&&(f, ev)) = next.peek() {
+                        if f >= (k + 1) * block_frames as u64 {
+                            break;
+                        }
+                        live.push(f, ev);
+                        next.next();
+                    }
+                    live.render_live(&mut *lb, &mut y).unwrap();
+                    if let Some(i) = (0..n).find(|&i| x[i].to_bits() != y[i].to_bits()) {
+                        panic!("{name}, block {block_frames}: block {k}, sample {i}: file {} live {}", x[i], y[i]);
+                    }
+                    assert_eq!(fb.stats().active_voices, lb.stats().active_voices, "{name}: block {k}");
+                    heard += energy(&x);
+                }
+                assert!(heard > 1.0, "{name}: the fixture made no sound, so nothing was compared");
+                assert_eq!(file.stats.notes, live.stats.notes);
+            }
+        }
+    }
+
+    /// An empty queue is never the end: past `MAX_TAIL_SECONDS` of silence a note
+    /// still sounds.
+    #[test]
+    fn a_live_render_does_not_end_on_silence() {
+        let cfg = live_cfg(4096);
+        let bank = sine_bank("kestrel_live_silence", &cfg);
+        let Ok(mut synth) = GpuSynth::new(&cfg, bank.clone()) else {
+            eprintln!("no GPU; skipped");
+            return;
+        };
+        let mut d = Driver::live(&cfg, bank).unwrap();
+        let mut out = vec![0.0f32; cfg.block_samples()];
+        let gap = ((MAX_TAIL_SECONDS + 10.0) * cfg.sample_rate as f64 / cfg.block_frames as f64) as u64;
+        for _ in 0..gap {
+            d.render_live(&mut synth, &mut out).unwrap();
+            assert_eq!(energy(&out), 0.0);
+        }
+        d.push(d.next_frame() + 100, Event::NoteOn { ch: 0, key: 69, vel: 100 });
+        d.render_live(&mut synth, &mut out).unwrap();
+        assert!(energy(&out) > 1.0, "the note after the gap was not heard");
+        assert_eq!(synth.stats().active_voices, 1);
+    }
+
+    /// A held note keeps sounding over any number of empty blocks, which the old
+    /// end-of-stream all-sound-off would have cut, and stops at its note-off.
+    #[test]
+    fn a_held_note_survives_an_empty_queue() {
+        let cfg = live_cfg(512);
+        let bank = sine_bank("kestrel_live_held", &cfg);
+        let Ok(mut synth) = GpuSynth::new(&cfg, bank.clone()) else {
+            eprintln!("no GPU; skipped");
+            return;
+        };
+        let mut d = Driver::live(&cfg, bank).unwrap();
+        let mut out = vec![0.0f32; cfg.block_samples()];
+        d.push(0, Event::NoteOn { ch: 3, key: 69, vel: 100 });
+        for k in 0..1000 {
+            d.render_live(&mut synth, &mut out).unwrap();
+            assert!(energy(&out) > 1.0, "block {k}: the held note went quiet");
+        }
+        d.push(d.next_frame(), Event::NoteOff { ch: 3, key: 69 });
+        for _ in 0..4 {
+            d.render_live(&mut synth, &mut out).unwrap();
+        }
+        assert_eq!(synth.stats().active_voices, 0);
+        assert_eq!(energy(&out), 0.0);
+    }
+
+    /// What a host sends for a System Reset, mid-render on every port: the parts
+    /// reset, then all sound off and reset controllers. It silences what is
+    /// sounding, puts the channel back, and the next note plays as on a fresh one.
+    #[test]
+    fn a_system_reset_mid_render_silences_and_restores() {
+        let cfg = live_cfg(512);
+        let bank = sine_bank("kestrel_live_reset", &cfg);
+        let Ok(mut synth) = GpuSynth::new(&cfg, bank.clone()) else {
+            eprintln!("no GPU; skipped");
+            return;
+        };
+        let mut fresh_synth = GpuSynth::new(&cfg, bank.clone()).unwrap();
+        let mut d = Driver::live(&cfg, bank.clone()).unwrap();
+        let mut out = vec![0.0f32; cfg.block_samples()];
+        for ch in [0u8, 17, 255] {
+            d.push(0, Event::PitchBend { ch, val: 3000 });
+            d.push(0, Event::Cc { ch, num: 11, val: 40 });
+            d.push(0, Event::Cc { ch, num: 64, val: 127 });
+            d.push(0, Event::NoteOn { ch, key: 69, vel: 100 });
+        }
+        for _ in 0..8 {
+            d.render_live(&mut synth, &mut out).unwrap();
+        }
+        assert_eq!(synth.stats().active_voices, 3);
+        let at = d.next_frame();
+        d.push(at, Event::ResetParts);
+        for ch in [0u8, 17, 255] {
+            d.push(at, Event::Cc { ch, num: 120, val: 0 });
+            d.push(at, Event::Cc { ch, num: 121, val: 0 });
+        }
+        d.render_live(&mut synth, &mut out).unwrap();
+        d.render_live(&mut synth, &mut out).unwrap();
+        assert_eq!(synth.stats().active_voices, 0);
+        assert_eq!(energy(&out), 0.0);
+
+        // The same note now, and on a driver that never saw the first, are the same bits.
+        let mut fresh = Driver::live(&cfg, bank).unwrap();
+        let mut want = vec![0.0f32; cfg.block_samples()];
+        for _ in 0..d.next_frame() / cfg.block_frames as u64 {
+            fresh.render_live(&mut fresh_synth, &mut want).unwrap();
+        }
+        for (dr, at) in [(&mut d, 0), (&mut fresh, 0)] {
+            let f = dr.next_frame() + at;
+            dr.push(f, Event::NoteOn { ch: 17, key: 69, vel: 100 });
+            dr.push(f + 4000, Event::NoteOff { ch: 17, key: 69 });
+        }
+        for k in 0..12 {
+            d.render_live(&mut synth, &mut out).unwrap();
+            fresh.render_live(&mut fresh_synth, &mut want).unwrap();
+            assert!(out.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "block {k} after the reset");
+        }
+        assert!(energy(&want) == 0.0 && synth.stats().active_voices == 0);
+    }
+
+    /// An event for a frame already rendered plays at the start of the next block:
+    /// the same bits as one pushed for that frame.
+    #[test]
+    fn a_late_event_plays_at_the_start_of_the_next_block() {
+        let cfg = live_cfg(512);
+        let bank = sine_bank("kestrel_live_late", &cfg);
+        let Ok(mut a_synth) = GpuSynth::new(&cfg, bank.clone()) else {
+            eprintln!("no GPU; skipped");
+            return;
+        };
+        let mut b_synth = GpuSynth::new(&cfg, bank.clone()).unwrap();
+        let (mut late, mut on_time) = (Driver::live(&cfg, bank.clone()).unwrap(), Driver::live(&cfg, bank).unwrap());
+        let n = cfg.block_samples();
+        let (mut x, mut y) = (vec![0.0f32; n], vec![0.0f32; n]);
+        for _ in 0..3 {
+            late.render_live(&mut a_synth, &mut x).unwrap();
+            on_time.render_live(&mut b_synth, &mut y).unwrap();
+        }
+        late.push(10, Event::NoteOn { ch: 0, key: 69, vel: 100 });
+        on_time.push(3 * 512, Event::NoteOn { ch: 0, key: 69, vel: 100 });
+        late.render_live(&mut a_synth, &mut x).unwrap();
+        on_time.render_live(&mut b_synth, &mut y).unwrap();
+        assert!(energy(&x) > 1.0);
+        // A sine from phase 0: silent on its first frame, sounding on its second.
+        assert!(x[2] != 0.0 && x[3] != 0.0, "the late note did not start on the block's first frame");
+        assert!(x.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    /// Settings that need the file are refused, and so is checkpointing.
+    #[test]
+    fn a_live_render_refuses_what_needs_a_file() {
+        let cfg = live_cfg(512);
+        let bank = sine_bank("kestrel_live_refuse", &cfg);
+        let phase = Config {
+            phase: crate::phase::PhaseSettings { mode: crate::phase::PhaseMode::Analytic, ..Default::default() },
+            ..cfg.clone()
+        };
+        let err = Driver::live(&phase, bank.clone()).err().expect("analytic phase was accepted").to_string();
+        assert!(err.contains("analytic phase"), "{err}");
+        let err = Driver::live(&Config { edo31: true, ..cfg.clone() }, bank.clone())
+            .err()
+            .expect("31-EDO was accepted")
+            .to_string();
+        assert!(err.contains("31-EDO"), "{err}");
+
+        let mut d = Driver::live(&cfg, bank.clone()).unwrap();
+        assert_eq!((d.track_count(), d.input_bytes()), (0, (0, 0)));
+        let mut e = Enc::new();
+        assert!(d.save_state(&mut e).unwrap_err().to_string().contains("cannot be checkpointed"));
+        assert!(d.prepare_ahead().is_err());
+        let mut cpu = crate::cpu::CpuSynth::new(&cfg, bank);
+        let mut out = vec![0.0f32; cfg.block_samples()];
+        assert!(d.render_live(&mut cpu, &mut out[1..]).is_err());
+        d.render_live(&mut cpu, &mut out).unwrap();
+        assert_eq!(d.next_frame(), 512);
+    }
+
+    /// Out-of-order pushes keep their order: the later push moves up to the
+    /// earlier frame rather than overtaking it.
+    #[test]
+    fn a_push_out_of_order_keeps_its_place() {
+        let cfg = live_cfg(512);
+        let bank = sine_bank("kestrel_live_order", &cfg);
+        let mut d = Driver::live(&cfg, bank).unwrap();
+        d.push(700, Event::NoteOn { ch: 0, key: 60, vel: 1 });
+        d.push(100, Event::NoteOff { ch: 0, key: 60 });
+        let Source::Live(q) = &d.source else { unreachable!() };
+        assert_eq!(q.iter().map(|e| e.0).collect::<Vec<_>>(), [700, 700]);
+    }
+
+    /// A rebuilt driver on a reset backend renders what a new pair does.
+    #[test]
+    fn a_reset_live_render_starts_over() {
+        let cfg = live_cfg(512);
+        let bank = sine_bank("kestrel_live_rebuild", &cfg);
+        let Ok(mut synth) = GpuSynth::new(&cfg, bank.clone()) else {
+            eprintln!("no GPU; skipped");
+            return;
+        };
+        let n = cfg.block_samples();
+        let run = |synth: &mut GpuSynth| -> Vec<f32> {
+            let mut d = Driver::live(&cfg, bank.clone()).unwrap();
+            for i in 0..20u64 {
+                d.push(i * 300, Event::NoteOn { ch: (i % 3) as u8, key: 50 + i as u8, vel: 100 });
+                d.push(i * 300 + 900, Event::NoteOff { ch: (i % 3) as u8, key: 50 + i as u8 });
+            }
+            d.push(0, Event::Cc { ch: 1, num: 74, val: 10 });
+            let mut all = Vec::new();
+            let mut out = vec![0.0f32; n];
+            for _ in 0..16 {
+                d.render_live(synth, &mut out).unwrap();
+                all.extend_from_slice(&out);
+            }
+            all
+        };
+        let first = run(&mut synth);
+        // Leave voices sounding, then reset.
+        let mut d = Driver::live(&cfg, bank.clone()).unwrap();
+        d.push(0, Event::NoteOn { ch: 0, key: 69, vel: 100 });
+        let mut out = vec![0.0f32; n];
+        d.render_live(&mut synth, &mut out).unwrap();
+        assert_eq!(synth.stats().active_voices, 1);
+        synth.reset();
+        let again = run(&mut synth);
+        assert!(energy(&first) > 1.0);
+        assert!(first.iter().zip(&again).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    /// Speed of a live render at the block sizes a realtime host uses. Set
+    /// KESTREL_LIVE_MIDI and KESTREL_LIVE_SF; KESTREL_LIVE_SECONDS defaults to 30.
+    #[test]
+    #[ignore = "measures; needs a real MIDI and soundfont, run with --ignored --nocapture"]
+    fn live_speed() {
+        let (Ok(midi), Ok(sf)) = (std::env::var("KESTREL_LIVE_MIDI"), std::env::var("KESTREL_LIVE_SF")) else {
+            eprintln!("set KESTREL_LIVE_MIDI and KESTREL_LIVE_SF");
+            return;
+        };
+        let seconds: f64 = std::env::var("KESTREL_LIVE_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(30.0);
+        let base = Config {
+            limiter: false,
+            clamp_output: false,
+            dc_blocker: false,
+            max_voices: 1 << 18,
+            ..Config::default()
+        };
+        let t = std::time::Instant::now();
+        let bank = Arc::new(crate::session::load_layered(&[PathBuf::from(&sf)], None, &base).unwrap());
+        eprintln!("soundfont loaded in {:.2?}", t.elapsed());
+        // Events read once, as a host would have them, ahead of any timing.
+        let end = (seconds * base.sample_rate as f64) as u64;
+        let events = file_frames(std::path::Path::new(&midi), base.sample_rate, end);
+        eprintln!("{} events in the first {seconds} s", events.len());
+        for block_frames in [128u32, 256, 512, 4096] {
+            let cfg = Config { block_frames, steal_fade_frames: base.steal_fade_frames.min(block_frames - 1), ..base.clone() };
+            let t = std::time::Instant::now();
+            let mut synth = GpuSynth::new(&cfg, bank.clone()).unwrap();
+            let made = t.elapsed();
+            let mut out = vec![0.0f32; cfg.block_samples()];
+            let t = std::time::Instant::now();
+            let mut d = Driver::live(&cfg, bank.clone()).unwrap();
+            let built = t.elapsed();
+            let t = std::time::Instant::now();
+            synth.reset();
+            let reset = t.elapsed();
+            let blocks = end.div_ceil(block_frames as u64);
+            let mut next = events.iter().peekable();
+            let (mut worst, mut worst_at, mut peak) = (std::time::Duration::ZERO, 0, 0);
+            let mut times = Vec::with_capacity(blocks as usize);
+            let all = std::time::Instant::now();
+            for k in 0..blocks {
+                let t = std::time::Instant::now();
+                while let Some(&&(f, ev)) = next.peek() {
+                    if f >= (k + 1) * block_frames as u64 {
+                        break;
+                    }
+                    d.push(f, ev);
+                    next.next();
+                }
+                d.render_live(&mut synth, &mut out).unwrap();
+                let took = t.elapsed();
+                peak = peak.max(synth.stats().active_voices);
+                times.push(took);
+                if took > worst {
+                    (worst, worst_at) = (took, k);
+                }
+            }
+            let wall = all.elapsed().as_secs_f64();
+            times.sort();
+            let p99 = times[times.len() * 99 / 100];
+            let budget = block_frames as f64 / cfg.sample_rate as f64;
+            eprintln!(
+                "block {block_frames:5} ({:.2} ms): {:6.2}x realtime, worst block {:.2?} (block {worst_at}), p99 {:.2?}, \
+                 over budget {} of {blocks}; GpuSynth::new {made:.2?}, Driver::live {built:.2?}, reset {reset:.2?}; {} notes, peak {peak} voices",
+                budget * 1000.0,
+                seconds / wall,
+                worst,
+                p99,
+                times.iter().filter(|t| t.as_secs_f64() > budget).count(),
+                d.stats.notes,
+            );
+        }
+    }
 }

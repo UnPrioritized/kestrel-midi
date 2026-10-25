@@ -802,6 +802,23 @@ impl Bank {
         Ok(())
     }
 
+    /// Keep only the presets at `bank` and `program`, `None` matching any, so a
+    /// layer answers for those alone. For a layer before `session::stack`, or a
+    /// bank used on its own. The samples and regions stay, unreferenced.
+    pub fn retain_presets(&mut self, bank: Option<u16>, program: Option<u16>) -> Result<()> {
+        self.presets.retain(|p| bank.is_none_or(|b| p.bank == b) && program.is_none_or(|g| p.program == g));
+        if self.presets.is_empty() {
+            bail!(
+                "{} has no preset at bank {}, program {}",
+                self.name,
+                bank.map_or("any".to_string(), |b| b.to_string()),
+                program.map_or("any".to_string(), |g| g.to_string())
+            );
+        }
+        self.finish();
+        Ok(())
+    }
+
     pub fn finish(&mut self) {
         for p in &mut self.presets {
             p.build_key_index(&self.regions);
@@ -1451,5 +1468,36 @@ mod tests {
         assert_eq!(timecents_to_secs(-12000.0), 0.0);
         assert!((timecents_to_secs(0.0) - 1.0).abs() < 1e-6);
         assert!((timecents_to_secs(1200.0) - 2.0).abs() < 1e-5);
+    }
+
+    /// A layer pinned to one program answers only that one when stacked: the
+    /// rest of the bank under it keeps every other program.
+    #[test]
+    fn a_pinned_layer_takes_over_only_its_program() {
+        let dir = std::env::temp_dir().join("kestrel_bank_pinned");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (sine, rich) = (dir.join("sine.sf2"), dir.join("rich.sf2"));
+        crate::testkit::simple_sf2(&sine, 48_000).unwrap();
+        crate::testkit::rich_sf2(&rich, 48_000).unwrap();
+        let cfg = crate::Config::default();
+        let name = |b: &Bank, prog: u16| b.presets[b.find_preset(0, prog).unwrap() as usize].name.clone();
+
+        let mut top = crate::load_bank(&rich, &cfg).unwrap();
+        top.retain_presets(Some(0), Some(1)).unwrap();
+        assert_eq!(top.presets.len(), 1);
+        assert_eq!(name(&top, 1), "split quiet");
+        let under = crate::load_bank(&sine, &cfg).unwrap();
+        let b = crate::session::stack(under, 1, std::iter::once(Ok(top)), None, &cfg).unwrap();
+        assert_eq!(name(&b, 0), "sine");
+        assert_eq!(name(&b, 1), "split quiet");
+
+        // Unpinned, the same layer takes program 0 as well.
+        let top = crate::load_bank(&rich, &cfg).unwrap();
+        let under = crate::load_bank(&sine, &cfg).unwrap();
+        let b = crate::session::stack(under, 1, std::iter::once(Ok(top)), None, &cfg).unwrap();
+        assert_eq!(name(&b, 0), "split");
+
+        let mut none = crate::load_bank(&rich, &cfg).unwrap();
+        assert!(none.retain_presets(Some(128), None).is_err());
     }
 }

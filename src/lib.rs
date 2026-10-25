@@ -60,3 +60,15 @@ pub fn load_bank(path: impl AsRef<Path>, cfg: &Config) -> Result<Bank> {
         ),
     }
 }
+
+// A host may hold a render on one thread and drive it from another.
+const _: fn() = || {
+    fn ok<T: Send + Sync>() {}
+    ok::<Driver>();
+    ok::<Bank>();
+    ok::<Config>();
+    ok::<gpu::GpuSynth>();
+    ok::<gpu::GpuShared>();
+    ok::<phase::PhaseBank>();
+    ok::<cpu::CpuSynth>();
+};
