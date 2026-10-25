@@ -63,3 +63,17 @@ pub fn load_bank(path: impl AsRef<Path>, cfg: &Config) -> Result<Bank> {
         ),
     }
 }
+
+// A host may hold a render on one thread and drive it from another. A driver
+// moves to that thread (its stream workers' channels are Send, not Sync).
+const _: fn() = || {
+    fn moves<T: Send>() {}
+    moves::<Driver>();
+    fn ok<T: Send + Sync>() {}
+    ok::<Bank>();
+    ok::<Config>();
+    ok::<gpu::GpuSynth>();
+    ok::<gpu::GpuShared>();
+    ok::<phase::PhaseBank>();
+    ok::<cpu::CpuSynth>();
+};

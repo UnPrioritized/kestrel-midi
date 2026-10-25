@@ -25,12 +25,17 @@ pub(crate) fn parse_backends(name: &str) -> Option<wgpu::Backends> {
 
 /// Which compiler turns the shaders into DX12 bytecode: DXC, statically linked \[2\]
 fn dx12_compiler() -> wgpu::Dx12Compiler {
-    if cfg!(all(windows, not(target_arch = "aarch64"))) {
+    if cfg!(all(windows, not(target_arch = "aarch64"), feature = "dx12-dxc")) {
         wgpu::Dx12Compiler::StaticDxc
     } else {
         wgpu::Dx12Compiler::Fxc
     }
 }
+
+/// Whether DX12 can compile these shaders. An x64 Windows build without the
+/// `dx12-dxc` feature has only FXC, which cannot, so it leaves DX12 out.
+const DX12_COMPILES: bool =
+    !cfg!(all(windows, not(target_arch = "aarch64"))) || cfg!(feature = "dx12-dxc");
 
 /// Discrete first, then integrated. Within a tier, prefer Vulkan over DX12 \[3\]
 fn rank(device_type: wgpu::DeviceType, backend: wgpu::Backend) -> (u8, u8) {
@@ -238,6 +243,16 @@ pub fn pick_adapter(cfg: &Config) -> Result<wgpu::Adapter> {
             let all = wgpu::Backends::all() - avoided;
             listed_backend(cfg, all).unwrap_or(all)
         }
+    };
+    let backends = if DX12_COMPILES {
+        backends
+    } else if backends == wgpu::Backends::DX12 {
+        bail!(
+            "this build of Kestrel has no DX12 shader compiler (it was built without the \
+             `dx12-dxc` feature); use --gpu-backend vulkan"
+        );
+    } else {
+        backends - wgpu::Backends::DX12
     };
 
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
