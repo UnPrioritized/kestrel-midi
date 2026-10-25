@@ -338,9 +338,13 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn the_render_adapter_reports_its_memory() {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        // GL reports no PCI ids to look up, and would touch this thread's context.
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
         let Some(adapter) = instance
-            .enumerate_adapters(wgpu::Backends::all())
+            .enumerate_adapters(wgpu::Backends::PRIMARY)
             .into_iter()
             .map(|a| a.get_info())
             .find(|i| i.device_type == wgpu::DeviceType::DiscreteGpu)

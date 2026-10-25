@@ -157,8 +157,12 @@ fn compiled() -> wgpu::Backends {
 
 /// The adapters on `backends`, listed in this process. The instance is made for \[12\]
 pub fn list_here(backends: wgpu::Backends) -> Vec<Listed> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() });
-    instance.enumerate_adapters(backends).iter().map(Listed::read).collect()
+    // GL on a thread of its own, so a host's GL context is never touched.
+    let (found, gl_failed) = super::device::adapters(backends, |a| Listed::read(&a));
+    if let Some(why) = gl_failed {
+        log::warn!("{why}");
+    }
+    found
 }
 
 /// The backends in `backends` this build has, in [`ORDER`].
