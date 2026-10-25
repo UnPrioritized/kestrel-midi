@@ -536,16 +536,18 @@ pub fn run_elevated(exe: &std::path::Path, args: &str, timeout: Duration) -> Ele
         // HRESULT_FROM_WIN32(ERROR_CANCELLED): the prompt was refused.
         return if e.code().0 as u32 == 0x8007_04C7 { Elevated::Declined } else { Elevated::Failed(e.to_string()) };
     }
-    if info.hProcess.is_invalid() {
+    // Copied out: the struct is packed on 32-bit Windows.
+    let process = info.hProcess;
+    if process.is_invalid() {
         return Elevated::Failed("no process was started".into());
     }
     let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
     // [35]
     unsafe {
-        let done = WaitForSingleObject(info.hProcess, ms) == windows::Win32::Foundation::WAIT_OBJECT_0;
+        let done = WaitForSingleObject(process, ms) == windows::Win32::Foundation::WAIT_OBJECT_0;
         let mut code = 0u32;
-        let read = GetExitCodeProcess(info.hProcess, &mut code).is_ok();
-        let _ = CloseHandle(info.hProcess);
+        let read = GetExitCodeProcess(process, &mut code).is_ok();
+        let _ = CloseHandle(process);
         match (done, read) {
             (true, true) => Elevated::Exited(code),
             (true, false) => Elevated::Failed("its exit code could not be read".into()),
