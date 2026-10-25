@@ -11,11 +11,12 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
-    #[cfg(windows)]
+    // Only for kestrel.exe, which the `cli` feature builds.
+    #[cfg(all(windows, feature = "cli"))]
     windows_version_info();
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "cli"))]
 fn windows_version_info() {
     // The host is Windows; so must the target be.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
