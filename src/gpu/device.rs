@@ -18,6 +18,9 @@ fn parse_backends(name: &str) -> Option<wgpu::Backends> {
         "dx12" | "d3d12" => Some(wgpu::Backends::DX12),
         "metal" => Some(wgpu::Backends::METAL),
         "gl" | "opengl" => Some(wgpu::Backends::GL),
+        // Everything but GL, for a host that has a GL context of its own on the
+        // thread it calls from. See `adapters`.
+        "primary" | "no-gl" => Some(wgpu::Backends::PRIMARY),
         "all" => Some(wgpu::Backends::all()),
         _ => None,
     }
@@ -97,7 +100,7 @@ pub fn create(
     }))
     .map_err(|e| {
         // [6]
-        let others = other_ways(&info);
+        let others = other_ways(cfg, &info);
         anyhow::anyhow!(
             "{}",
             open_failure(
@@ -161,12 +164,13 @@ fn backend_word(b: wgpu::Backend) -> &'static str {
 }
 
 /// The other ways this machine offers to open a GPU, which a failure names: every \[9\]
-fn other_ways(failed: &wgpu::AdapterInfo) -> Vec<String> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let mut found: Vec<String> = instance
-        .enumerate_adapters(wgpu::Backends::all())
+fn other_ways(cfg: &Config, failed: &wgpu::AdapterInfo) -> Vec<String> {
+    let Ok(backends) = backends_for(cfg) else {
+        return Vec::new();
+    };
+    let (infos, _) = adapters(backends, |a| a.get_info());
+    let mut found: Vec<String> = infos
         .into_iter()
-        .map(|a| a.get_info())
         .filter(|i| i.device_type != wgpu::DeviceType::Cpu)
         .filter(|i| !(i.name == failed.name && i.backend == failed.backend))
         .map(|i| format!("{} on {:?} (--gpu-backend {})", i.name, i.backend, backend_word(i.backend)))
@@ -198,25 +202,31 @@ fn open_failure(adapter: &str, backend: wgpu::Backend, driver: &str, error: &str
     text
 }
 
-/// The adapter a render with `cfg` runs on, chosen as `create` chooses it, \[10\]
-pub fn pick_adapter(cfg: &Config) -> Result<wgpu::Adapter> {
+/// The backends a render with `cfg` may open: `--gpu-backend`'s, or all of
+/// them, less DX12 in a build that cannot compile the shaders for it.
+fn backends_for(cfg: &Config) -> Result<wgpu::Backends> {
     let backends = match &cfg.gpu_backend {
         Some(b) => parse_backends(b)
             .ok_or_else(|| anyhow::anyhow!("unknown gpu backend {b:?}"))?,
         None => wgpu::Backends::all(),
     };
-    let backends = if DX12_COMPILES {
-        backends
+    if DX12_COMPILES {
+        Ok(backends)
     } else if backends == wgpu::Backends::DX12 {
         bail!(
             "this build of Kestrel has no DX12 shader compiler (it was built without the \
              `dx12-dxc` feature); use --gpu-backend vulkan"
         );
     } else {
-        backends - wgpu::Backends::DX12
-    };
+        Ok(backends - wgpu::Backends::DX12)
+    }
+}
 
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+/// A wgpu instance with only these backends, so nothing else is initialised.
+fn instance_for(backends: wgpu::Backends) -> wgpu::Instance {
+    #[cfg(test)]
+    tests::INSTANCES.with(|i| i.borrow_mut().push(backends));
+    wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends,
         backend_options: wgpu::BackendOptions {
             dx12: wgpu::Dx12BackendOptions {
@@ -226,13 +236,65 @@ pub fn pick_adapter(cfg: &Config) -> Result<wgpu::Adapter> {
             ..Default::default()
         },
         ..Default::default()
-    });
+    })
+}
 
-    let mut candidates: Vec<wgpu::Adapter> = instance
-        .enumerate_adapters(backends)
-        .into_iter()
-        .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
-        .collect();
+/// Every adapter on `backends`, each made into a `T` by `each`, and why GL could
+/// not be looked at if it was asked for and failed.
+///
+/// GL is looked at on a thread of its own. Opening wgpu's GL backend makes an
+/// EGL context current on the calling thread and then releases it, which in a
+/// host that renders with GL either fails (EGL_BAD_ACCESS, which wgpu-hal
+/// panics on) or unbinds the host's own context. On a private thread the
+/// caller's context is never touched, and a panic there is caught and reported
+/// as "GL unavailable" instead. A GL adapter that is then opened as a device
+/// does use the thread it is opened on: that is a render asking for GL.
+fn adapters<T: Send + 'static>(
+    backends: wgpu::Backends,
+    each: fn(wgpu::Adapter) -> T,
+) -> (Vec<T>, Option<String>) {
+    let rest = backends - wgpu::Backends::GL;
+    let mut found: Vec<T> = if rest.is_empty() {
+        Vec::new()
+    } else {
+        instance_for(rest).enumerate_adapters(rest).into_iter().map(each).collect()
+    };
+    if !backends.contains(wgpu::Backends::GL) {
+        return (found, None);
+    }
+    #[cfg(test)]
+    tests::INSTANCES.with(|i| i.borrow_mut().push(wgpu::Backends::empty()));
+    let probe = std::thread::Builder::new().name("kestrel-gl-probe".into()).spawn(move || {
+        let gl = wgpu::Backends::GL;
+        instance_for(gl).enumerate_adapters(gl).into_iter().map(each).collect::<Vec<T>>()
+    });
+    let failed = match probe.map_err(|e| e.to_string()).and_then(|t| t.join().map_err(panic_text)) {
+        Ok(gl) => {
+            found.extend(gl);
+            None
+        }
+        Err(why) => Some(format!("GL unavailable: {why}")),
+    };
+    (found, failed)
+}
+
+/// What a caught panic said.
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "the GL backend panicked".to_string())
+}
+
+/// The adapter a render with `cfg` runs on, chosen as `create` chooses it, \[10\]
+pub fn pick_adapter(cfg: &Config) -> Result<wgpu::Adapter> {
+    let backends = backends_for(cfg)?;
+    let (mut candidates, gl_failed) = adapters(backends, |a| a);
+    if let Some(why) = gl_failed {
+        log::warn!("{why}");
+    }
+    candidates.retain(|a| a.get_info().device_type != wgpu::DeviceType::Cpu);
 
     if let Some(want) = &cfg.gpu_adapter {
         let want = want.to_ascii_lowercase();
@@ -387,10 +449,11 @@ pub fn bind(
 
 /// List every adapter wgpu can reach, for working out which device a render \[17\]
 pub fn print_adapters() -> Result<()> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    for a in instance.enumerate_adapters(wgpu::Backends::all()) {
-        let info = a.get_info();
-        let l = a.limits();
+    let (found, gl_failed) = adapters(wgpu::Backends::all(), |a| (a.get_info(), a.limits(), a.features()));
+    if let Some(why) = gl_failed {
+        println!("Gl  {why}");
+    }
+    for (info, l, features) in found {
         println!(
             "{:?}  {}  [{:?}]  driver {} {}",
             info.backend, info.name, info.device_type, info.driver, info.driver_info
@@ -424,9 +487,9 @@ pub fn print_adapters() -> Result<()> {
         }
         println!(
             "    subgroups {} | int64 {} | timestamps {}",
-            a.features().contains(wgpu::Features::SUBGROUP),
-            a.features().contains(wgpu::Features::SHADER_INT64),
-            a.features().contains(wgpu::Features::TIMESTAMP_QUERY),
+            features.contains(wgpu::Features::SUBGROUP),
+            features.contains(wgpu::Features::SHADER_INT64),
+            features.contains(wgpu::Features::TIMESTAMP_QUERY),
         );
     }
     Ok(())
@@ -484,19 +547,13 @@ impl AdapterSummary {
 
 /// Every adapter wgpu can reach, best first, and the index of the one \[25\]
 pub fn survey(cfg: &Config) -> Result<(Vec<AdapterSummary>, Option<usize>)> {
-    let backends = match &cfg.gpu_backend {
-        Some(b) => parse_backends(b)
-            .ok_or_else(|| anyhow::anyhow!("unknown gpu backend {b:?}"))?,
-        None => wgpu::Backends::all(),
-    };
+    let backends = backends_for(cfg)?;
     let want = cfg.gpu_adapter.as_ref().map(|w| w.to_ascii_lowercase());
 
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let mut found: Vec<(wgpu::AdapterInfo, wgpu::Limits)> = instance
-        .enumerate_adapters(wgpu::Backends::all())
-        .into_iter()
-        .map(|a| (a.get_info(), a.limits()))
-        .collect();
+    let (mut found, gl_failed) = adapters(backends, |a| (a.get_info(), a.limits()));
+    if let Some(why) = gl_failed {
+        log::warn!("{why}");
+    }
     found.sort_by_key(|(i, _)| rank(i));
 
     let pick = found.iter().position(|(i, _)| {
@@ -504,9 +561,7 @@ pub fn survey(cfg: &Config) -> Result<(Vec<AdapterSummary>, Option<usize>)> {
             Some(w) => i.name.to_ascii_lowercase().contains(w),
             None => true,
         };
-        i.device_type != wgpu::DeviceType::Cpu
-            && backends.contains(wgpu::Backends::from(i.backend))
-            && named
+        i.device_type != wgpu::DeviceType::Cpu && named
     });
 
     let list = found
@@ -531,6 +586,58 @@ pub fn survey(cfg: &Config) -> Result<(Vec<AdapterSummary>, Option<usize>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The backends of every wgpu instance made on this thread, with an empty
+        /// set where GL was handed to a probe thread.
+        pub(super) static INSTANCES: std::cell::RefCell<Vec<wgpu::Backends>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn instances_made(f: impl FnOnce()) -> Vec<wgpu::Backends> {
+        INSTANCES.with(|i| i.borrow_mut().clear());
+        f();
+        INSTANCES.with(|i| i.take())
+    }
+
+    /// A host that renders with GL names a backend, and the survey then opens
+    /// that backend alone: no GL instance, here or on a probe thread.
+    #[test]
+    fn a_survey_on_vulkan_makes_no_gl_instance() {
+        let cfg = Config { gpu_backend: Some("vulkan".into()), ..Config::default() };
+        let made = instances_made(|| {
+            let (list, _) = survey(&cfg).unwrap();
+            assert!(list.iter().all(|a| a.backend == wgpu::Backend::Vulkan), "{list:?}");
+        });
+        assert_eq!(made, vec![wgpu::Backends::VULKAN]);
+
+        let cfg = Config { gpu_backend: Some("primary".into()), ..Config::default() };
+        let made = instances_made(|| {
+            let (list, _) = survey(&cfg).unwrap();
+            assert!(list.iter().all(|a| a.backend != wgpu::Backend::Gl), "{list:?}");
+        });
+        assert!(made.iter().all(|b| !b.is_empty() && !b.contains(wgpu::Backends::GL)), "{made:?}");
+    }
+
+    /// With no backend named, GL is still listed, but looked at on its own thread
+    /// and never on the caller's.
+    #[test]
+    fn a_survey_of_every_backend_looks_at_gl_on_a_thread_of_its_own() {
+        let made = instances_made(|| {
+            survey(&Config::default()).unwrap();
+        });
+        assert!(made.iter().all(|b| !b.contains(wgpu::Backends::GL)), "{made:?}");
+        assert!(made.contains(&wgpu::Backends::empty()), "{made:?}");
+    }
+
+    /// What a GL probe that panicked says, such as wgpu-hal's unwrap of EGL_BAD_ACCESS.
+    #[test]
+    fn a_panic_on_the_gl_thread_is_read_as_text() {
+        let literal = std::thread::spawn(|| panic!("EGL_BAD_ACCESS")).join().unwrap_err();
+        let formatted = std::thread::spawn(|| panic!("error {}", 0x3002)).join().unwrap_err();
+        assert_eq!(panic_text(literal), "EGL_BAD_ACCESS");
+        assert_eq!(panic_text(formatted), "error 12290");
+    }
 
     /// What a user of an integrated GPU saw: "Parent device is lost", and nothing else.
     #[test]
