@@ -647,6 +647,8 @@ pub struct Driver {
     /// Each channel's selected tuning program, `bank << 7 | program`, RPN 3 and 4. \[58\]
     tuning_sel: [u16; CHANNELS],
     cfg: Config,
+    /// Voices allowed now, at most `cfg.max_voices`: `set_voice_cap`.
+    voice_cap: u32,
     bank: Arc<Bank>,
     stream: Source,
     /// The backend has no pool (`Backend::has_pool` is false), so every \[59\]
@@ -887,6 +889,7 @@ impl Driver {
             mts_tables: Vec::new(),
             tuning_sel: [0; CHANNELS],
             cfg: cfg.clone(),
+            voice_cap: cfg.max_voices,
             bank,
             stream,
             admit_all: false,
@@ -1079,6 +1082,12 @@ impl Driver {
             let frame = queue.back().map_or(frame, |&(last, _)| frame.max(last));
             queue.push_back((frame, ev));
         }
+    }
+
+    /// Voices admitted under from the next block on, 1..=`max_voices`; the backend gets the same cap
+    /// (`GpuSynth::set_voice_cap`), which steals what's over it.
+    pub fn set_voice_cap(&mut self, cap: u32) {
+        self.voice_cap = cap.clamp(1, self.cfg.max_voices);
     }
 
     /// Absolute frame where the block `render_live` renders next starts.
@@ -1557,7 +1566,7 @@ impl Driver {
         let take = if self.admit_all {
             want
         } else {
-            self.cfg.admit_take(live, want as u32) as usize
+            self.cfg.admit_take_capped(live, want as u32, self.voice_cap) as usize
         };
         self.stats.dropped += self.cand_seen - take as u64;
         let stolen_before = backend.stats().stolen;
@@ -2646,6 +2655,8 @@ impl Driver {
             // Rebuilt from the configuration and the soundfont.
             phase_bank: _,
             cfg: _,
+            // (moved only by a live host; a live render is never saved: max_voices again)
+            voice_cap: _,
             bank: _,
             key_static: _,
             glide: _,
@@ -3180,6 +3191,43 @@ mod live_tests {
         d.render_live(&mut synth, &mut out).unwrap();
         assert!(energy(&out) > 1.0, "the note after the gap was not heard");
         assert_eq!(synth.stats().active_voices, 1);
+    }
+
+    /// A voice cap lowered mid-render brings the sounding voices down to it with
+    /// no new note-on (quietest stolen), lets no note in over it, and raised
+    /// again lets notes in as before.
+    #[test]
+    fn a_lowered_voice_cap_steals_down_to_it() {
+        let cfg = live_cfg(512);
+        let bank = sine_bank("kestrel_live_cap", &cfg);
+        let Ok(mut synth) = GpuSynth::new(&cfg, bank.clone()) else {
+            eprintln!("no GPU; skipped");
+            return;
+        };
+        let mut d = Driver::live(&cfg, bank).unwrap();
+        let mut out = vec![0.0f32; cfg.block_samples()];
+        for key in 0..100u8 {
+            d.push(0, Event::NoteOn { ch: 0, key, vel: 1 + key });
+        }
+        d.render_live(&mut synth, &mut out).unwrap();
+        assert_eq!(synth.stats().active_voices, 100);
+        d.set_voice_cap(30);
+        synth.set_voice_cap(30);
+        // (stolen voices fade out over the steal fade, then leave)
+        for _ in 0..4 {
+            d.render_live(&mut synth, &mut out).unwrap();
+        }
+        assert_eq!(synth.stats().active_voices, 30);
+        d.push(d.next_frame(), Event::NoteOn { ch: 1, key: 60, vel: 127 });
+        for _ in 0..4 {
+            d.render_live(&mut synth, &mut out).unwrap();
+        }
+        assert!(synth.stats().active_voices <= 30, "{}", synth.stats().active_voices);
+        d.set_voice_cap(u32::MAX);
+        synth.set_voice_cap(u32::MAX);
+        d.push(d.next_frame(), Event::NoteOn { ch: 2, key: 61, vel: 127 });
+        d.render_live(&mut synth, &mut out).unwrap();
+        assert_eq!(synth.stats().active_voices, 31);
     }
 
     /// A held note keeps sounding over any number of empty blocks, which the old

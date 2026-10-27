@@ -84,7 +84,14 @@ pub enum AdmitRule {
 impl Config {
     /// How many of `queued` note-ons a block can admit, given `live` voices \[11\]
     pub fn admit_take(&self, live: u32, queued: u32) -> u32 {
-        let cap = self.max_voices;
+        self.admit_take_capped(live, queued, self.max_voices)
+    }
+
+    /// `admit_take` under a voice cap at or below `max_voices`, which a live host may move while it plays
+    /// (Spiderweb: lowered when blocks fall behind real time). `live` may be over the cap just after it was
+    /// lowered: nothing is admitted then until steals bring it back.
+    pub fn admit_take_capped(&self, live: u32, queued: u32, cap: u32) -> u32 {
+        let cap = cap.min(self.max_voices);
         let want = queued.min(cap);
         if live + want <= cap {
             return want;
@@ -93,7 +100,7 @@ impl Config {
             StealRule::DropNew => 0,
             _ => (live + want - cap).min(live).min(self.max_steal()),
         };
-        want.min(cap - (live - need))
+        want.min(cap.saturating_sub(live - need))
     }
 }
 

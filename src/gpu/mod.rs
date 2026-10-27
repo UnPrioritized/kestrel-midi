@@ -510,6 +510,8 @@ struct Groups {
 #[allow(dead_code)] // several buffers are only referenced through bind groups
 pub struct GpuSynth {
     cfg: Config,
+    /// Voices allowed now, at most `cfg.max_voices` (the pool is sized for that): `set_voice_cap`.
+    voice_cap: u32,
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_name: String,
@@ -895,7 +897,13 @@ struct SpawnPlan {
 }
 
 fn plan_spawns(cfg: &Config, live: u32, pending: &[SpawnCmd], scratch: &mut Vec<SpawnCmd>) -> SpawnPlan {
-    let cap = cfg.max_voices;
+    plan_spawns_capped(cfg, cfg.max_voices, live, pending, scratch)
+}
+
+/// `plan_spawns` under a voice cap at or below `max_voices` (`GpuSynth::set_voice_cap`). Voices over the cap are
+/// stolen (by the steal rule, at most `max_steal` a block) even in a block with no note-ons.
+fn plan_spawns_capped(cfg: &Config, cap: u32, live: u32, pending: &[SpawnCmd], scratch: &mut Vec<SpawnCmd>) -> SpawnPlan {
+    let cap = cap.min(cfg.max_voices);
     let mut dropped = 0u64;
 
     // [76]
@@ -914,7 +922,7 @@ fn plan_spawns(cfg: &Config, live: u32, pending: &[SpawnCmd], scratch: &mut Vec<
             StealRule::DropNew => {}
         }
     }
-    let spawn_count = want.min(cap - (live - steal_k));
+    let spawn_count = want.min(cap.saturating_sub(live - steal_k));
     dropped += (want - spawn_count) as u64;
 
     let total = pending.len();
@@ -1683,6 +1691,7 @@ impl GpuSynth {
 
         let s = GpuSynth {
             cfg: cfg.clone(),
+            voice_cap: cfg.max_voices,
             device,
             queue,
             adapter_name,
@@ -2254,7 +2263,7 @@ impl Backend for GpuSynth {
 
     fn spawn(&mut self, cmds: &[SpawnCmd]) -> Result<()> {
         // [125]
-        let plan = plan_spawns(&self.cfg, self.live, cmds, &mut self.spawn_scratch);
+        let plan = plan_spawns_capped(&self.cfg, self.voice_cap, self.live, cmds, &mut self.spawn_scratch);
         self.dropped += plan.dropped;
         if plan.spawn_count > 0 {
             self.grow_cmds(plan.spawn_count);
@@ -2697,6 +2706,18 @@ impl GpuSynth {
 }
 
 impl GpuSynth {
+    /// Voices allowed from the next block on, 1..=`max_voices` (the pool stays sized for `max_voices`). Lowered
+    /// below the voices sounding, the extra ones are stolen as for a full pool (faded, at most `max_steal` a
+    /// block). Give the driver the same cap: `Driver::set_voice_cap`.
+    pub fn set_voice_cap(&mut self, cap: u32) {
+        self.voice_cap = cap.clamp(1, self.cfg.max_voices);
+    }
+
+    /// The voice cap now (`set_voice_cap`).
+    pub fn voice_cap(&self) -> u32 {
+        self.voice_cap
+    }
+
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
     }
