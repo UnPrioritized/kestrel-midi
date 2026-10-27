@@ -327,6 +327,8 @@ struct Builder<'a> {
     note_ticks: &'a [u64],
     /// Each note's key to build on and its tuning in cents, once anything has been \[28\]
     note_tune: &'a [NoteTune],
+    /// Each note's loudness factor (live `push_scaled`); empty = all 1.
+    note_scale: &'a [f32],
     deferred_now: &'a [SpawnCmd],
     first_id: u64,
     block_start: u64,
@@ -364,6 +366,10 @@ impl Builder<'_> {
             self.first_id + c.id_off,
             row_bias,
         );
+        if let Some(&s) = self.note_scale.get(c.note as usize) {
+            cmd.gain_l *= s;
+            cmd.gain_r *= s;
+        }
         if let Some(pb) = self.phase {
             let angle = match *memo {
                 Some((note, a)) if note == c.note => a,
@@ -493,8 +499,8 @@ struct InFlight {
 /// Where a render's events come from.
 enum Source {
     File(MidiStream),
-    /// Pushed by the host as (absolute output frame, event), frames non-decreasing.
-    Live(VecDeque<(u64, Event)>),
+    /// Pushed by the host as (absolute output frame, event, loudness factor), frames non-decreasing.
+    Live(VecDeque<(u64, Event, f32)>),
 }
 
 pub struct Driver {
@@ -506,6 +512,13 @@ pub struct Driver {
     tuned: bool,
     /// This block's tuned note-ons, one per entry of `notes` once `tuned`, and empty \[40\]
     note_tune: Vec<NoteTune>,
+    /// Live only: each note-on's loudness factor (`push_scaled`), one per entry of `notes` while `scaling`, else
+    /// empty (1.0). `scaled_seen`: a factor other than 1 was ever pushed (`scaling` follows it at a block's start,
+    /// so a block's notes are all recorded or none). `next_scale`: the factor of the event being handled.
+    note_scale: Vec<f32>,
+    scaling: bool,
+    scaled_seen: bool,
+    next_scale: f32,
     /// The tuning of every key that the configuration gives (`Config::tuning`, which \[41\]
     key_static: Option<Arc<crate::tuning::Tuning>>,
     /// MIDI Tuning Standard tuning programs a file has set (`Config::mts_notes`): each a \[42\]
@@ -691,6 +704,10 @@ impl Driver {
             // A tuning from the configuration is on from the first note.
             tuned: cfg.tuning.is_some(),
             note_tune: Vec::new(),
+            note_scale: Vec::new(),
+            scaling: false,
+            scaled_seen: false,
+            next_scale: 1.0,
             key_static: cfg.tuning.clone(),
             mts_tables: Vec::new(),
             tuning_sel: [0; CHANNELS],
@@ -880,9 +897,21 @@ impl Driver {
     /// the order is kept. A frame the render has passed plays at the start of the
     /// next block. Does nothing on a driver that renders a file.
     pub fn push(&mut self, frame: u64, ev: Event) {
+        self.push_scaled(frame, ev, 1.0);
+    }
+
+    /// `push` with a loudness factor for a note-on (ignored for anything else): its voices' gain is multiplied
+    /// by `scale`, an amplitude (2.0 = two copies of the note sounding together). For a host that merges stacked
+    /// copies of a note into one voice (Spiderweb's live playback: a black MIDI wall is mostly copies of one
+    /// key). Kestrel's own ranking of note-ons by loudness sees the factor too.
+    pub fn push_scaled(&mut self, frame: u64, ev: Event, scale: f32) {
         if let Source::Live(queue) = &mut self.source {
-            let frame = queue.back().map_or(frame, |&(last, _)| frame.max(last));
-            queue.push_back((frame, ev));
+            let frame = queue.back().map_or(frame, |&(last, _, _)| frame.max(last));
+            let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+            if scale != 1.0 {
+                self.scaled_seen = true;
+            }
+            queue.push_back((frame, ev, scale));
         }
     }
 
@@ -929,7 +958,11 @@ impl Driver {
     fn next_event(&mut self, block_end: u64) -> Option<(u64, Event)> {
         match &mut self.source {
             Source::File(stream) => stream.next(),
-            Source::Live(queue) if queue.front()?.0 < block_end => queue.pop_front(),
+            Source::Live(queue) if queue.front()?.0 < block_end => {
+                let (frame, ev, scale) = queue.pop_front()?;
+                self.next_scale = scale;
+                Some((frame, ev))
+            }
             Source::Live(_) => None,
         }
     }
@@ -972,6 +1005,8 @@ impl Driver {
         self.notes.clear();
         self.note_ticks.clear();
         self.note_tune.clear();
+        self.note_scale.clear();
+        self.scaling = self.scaled_seen;
         self.note_ordinal.clear();
         self.cands.clear();
         self.cand_seen = 0;
@@ -1376,6 +1411,9 @@ impl Driver {
                     if self.tuned {
                         self.note_tune[notes] = self.note_tune[n];
                     }
+                    if self.scaling {
+                        self.note_scale[notes] = self.note_scale[n];
+                    }
                     notes += 1;
                 }
                 for j in r..end {
@@ -1395,6 +1433,7 @@ impl Driver {
         self.note_ordinal.truncate(notes);
         self.note_ticks.truncate(notes);
         self.note_tune.truncate(notes);
+        self.note_scale.truncate(notes);
         self.cand_stride *= 2;
     }
 
@@ -1411,6 +1450,7 @@ impl Driver {
             note_ordinal: &self.note_ordinal,
             note_ticks: &self.note_ticks,
             note_tune: &self.note_tune,
+            note_scale: &self.note_scale,
             deferred_now: &self.deferred_now,
             first_id: self.block_first_id,
             block_start,
@@ -1596,6 +1636,8 @@ impl Driver {
                 }
                 let note = self.notes.len() as u32;
                 let mut recorded = false;
+                // (live push_scaled: this note-on stands for that many copies)
+                let scale = std::mem::replace(&mut self.next_scale, 1.0);
                 // [125]
                 let mut kept = None;
                 // Every layer of one note-on shares one angle, parked or not.
@@ -1622,6 +1664,8 @@ impl Driver {
                                     id,
                                     0,
                                 );
+                                cmd.gain_l *= scale;
+                                cmd.gain_r *= scale;
                                 if self.cfg.phase.active() {
                                     let angle = *deferred_angle.get_or_insert_with(||
                                         self.phase_bank.angle(tick, ch, key));
@@ -1660,10 +1704,13 @@ impl Driver {
                         if self.tuned {
                             self.note_tune.push(nt);
                         }
+                        if self.scaling {
+                            self.note_scale.push(scale);
+                        }
                         recorded = true;
                     }
                     self.cands.push(Cand {
-                        key: rank_key(p.gain_l, p.gain_r, index),
+                        key: rank_key(p.gain_l * scale, p.gain_r * scale, index),
                         note,
                         region: p.region,
                         id_off: id - self.block_first_id,
@@ -2050,6 +2097,11 @@ impl Driver {
             cfg: _,
             // (moved only by a live host; a live render is never saved: max_voices again)
             voice_cap: _,
+            // (live only, like voice_cap)
+            note_scale: _,
+            scaling: _,
+            scaled_seen: _,
+            next_scale: _,
             bank: _,
             key_static: _,
             glide: _,
@@ -2720,6 +2772,33 @@ mod tests {
         d.push(100, Event::NoteOff { ch: 0, key: 60 });
         let Source::Live(q) = &d.source else { unreachable!() };
         assert_eq!(q.iter().map(|e| e.0).collect::<Vec<_>>(), [700, 700]);
+    }
+
+    /// A note-on pushed with a loudness factor sounds that much louder (amplitude), and a file render or a
+    /// plain push is unchanged: two pushes of factor 1 and one of factor 2 on one frame are the same sound.
+    #[test]
+    fn a_scaled_note_on_is_its_copies_merged() {
+        let cfg = live_cfg(512);
+        let bank = sine_bank("kestrel_live_scale", &cfg);
+        let Ok(mut a) = GpuSynth::new(&cfg, bank.clone()) else {
+            eprintln!("no GPU; skipped");
+            return;
+        };
+        let mut b = GpuSynth::new(&cfg, bank.clone()).unwrap();
+        let mut two = Driver::live(&cfg, bank.clone()).unwrap();
+        let mut one = Driver::live(&cfg, bank).unwrap();
+        two.push(10, Event::NoteOn { ch: 0, key: 69, vel: 100 });
+        two.push(10, Event::NoteOn { ch: 0, key: 69, vel: 100 });
+        one.push_scaled(10, Event::NoteOn { ch: 0, key: 69, vel: 100 }, 2.0);
+        let (mut x, mut y) = (vec![0.0f32; cfg.block_samples()], vec![0.0f32; cfg.block_samples()]);
+        for _ in 0..4 {
+            two.render_live(&mut a, &mut x).unwrap();
+            one.render_live(&mut b, &mut y).unwrap();
+            let worst = x.iter().zip(&y).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 1e-4, "two copies vs one at x2 differ by {worst}");
+        }
+        assert!(energy(&x) > 1.0);
+        assert_eq!((a.stats().active_voices, b.stats().active_voices), (2, 1));
     }
 
     /// A rebuilt driver on a reset backend renders what a new pair does.
