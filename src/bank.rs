@@ -599,6 +599,7 @@ impl Preset {
 }
 
 /// Everything the renderer needs from a soundfont.
+#[derive(Clone)]
 pub struct Bank {
     pub pool: Vec<i16>,
     /// Rate every pool sample is stored at, or 0 when the pool is mixed-rate \[60\]
