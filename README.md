@@ -1,5 +1,20 @@
 # Kestrel
 
+> **This is Spiderweb's copy of Kestrel** (branch `spiderweb`), kept public because Kestrel is under the
+> Mozilla Public License 2.0 and [Spiderweb](https://github.com/UnPrioritized/Spiderweb) ships it inside its
+> playback. Kestrel is by [thtstickyboi](https://github.com/thtstickyboi/kestrel-midi); the live playing interface
+> is by [mbms](https://github.com/mbms0/kestrel-midi). This branch is mbms's fork plus three small changes for
+> Spiderweb's live playback:
+>
+> - **A voice cap a live host can move while it plays** (`fde6e64`): Spiderweb lowers or raises the voice limit
+>   during a song when the graphics card falls behind, without restarting the synth.
+> - **A loudness factor on live note-ons** (`389485a`): when Spiderweb sends one note-on for several identical
+>   notes stacked on the same key, the note sounds as loud as the whole stack would.
+> - **Bank can be cloned** (`1480dfe`): lets Spiderweb keep soundfonts loaded and open a new synth on them in
+>   a moment when a setting changes, instead of reading them from disk again.
+>
+> Everything else is Kestrel as it is upstream. The rest of this README is Kestrel's own.
+
 '*experimental*'
 
 A GPU-accelerated SoundFont/SFZ synthesizer for Black MIDI.
