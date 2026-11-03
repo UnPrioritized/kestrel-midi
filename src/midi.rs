@@ -276,9 +276,78 @@ pub(crate) fn window_share(lens: &[u64], budget: u64) -> usize {
     TRACK_BUF
 }
 
+/// MIDI files a host holds in memory, under a name that need not exist on disk:
+/// every reader of a MIDI file looks here before it opens the file, so a file
+/// the host makes (Spiderweb's pieces, made ahead of its play line) is rendered
+/// without being written to disk first.
+static IN_MEMORY: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<[u8]>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Make `bytes` the MIDI file at `path` for every reader until `let_go_in_memory`.
+pub fn hold_in_memory(path: impl Into<PathBuf>, bytes: Arc<[u8]>) {
+    IN_MEMORY.lock().unwrap_or_else(|e| e.into_inner()).insert(path.into(), bytes);
+}
+
+/// Forget a file `hold_in_memory` gave (readers already open keep their copy).
+pub fn let_go_in_memory(path: &Path) {
+    IN_MEMORY.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+}
+
+fn held_in_memory(path: &Path) -> Option<Arc<[u8]>> {
+    IN_MEMORY.lock().unwrap_or_else(|e| e.into_inner()).get(path).cloned()
+}
+
+/// A MIDI file's bytes: on disk, or held in memory.
+pub(crate) enum MidiSource {
+    File(File),
+    Memory(std::io::Cursor<Arc<[u8]>>),
+}
+
+impl MidiSource {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
+        match held_in_memory(path) {
+            Some(b) => Ok(MidiSource::Memory(std::io::Cursor::new(b))),
+            None => File::open(path).map(MidiSource::File),
+        }
+    }
+
+    pub(crate) fn len(&self) -> std::io::Result<u64> {
+        match self {
+            MidiSource::File(f) => Ok(f.metadata()?.len()),
+            MidiSource::Memory(c) => Ok(c.get_ref().len() as u64),
+        }
+    }
+}
+
+/// The size of the MIDI file at `path` (held in memory or on disk).
+pub fn midi_file_len(path: &Path) -> std::io::Result<u64> {
+    match held_in_memory(path) {
+        Some(b) => Ok(b.len() as u64),
+        None => std::fs::metadata(path).map(|m| m.len()),
+    }
+}
+
+impl Read for MidiSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            MidiSource::File(f) => f.read(buf),
+            MidiSource::Memory(c) => c.read(buf),
+        }
+    }
+}
+
+impl Seek for MidiSource {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            MidiSource::File(f) => f.seek(pos),
+            MidiSource::Memory(c) => c.seek(pos),
+        }
+    }
+}
+
 /// A single track chunk with its own file cursor and read window.
 pub(crate) struct TrackReader {
-    file: File,
+    file: MidiSource,
     buf: Box<[u8]>,
     pos: usize,
     filled: usize,
@@ -306,7 +375,7 @@ pub(crate) struct TrackReader {
 impl TrackReader {
     /// A reader over the `len` bytes of chunk at `offset`, pulling `window` \[27\]
     pub(crate) fn open(path: &Path, offset: u64, len: u64, window: usize) -> Result<Self> {
-        let mut file = File::open(path)?;
+        let mut file = MidiSource::open(path)?;
         file.seek(SeekFrom::Start(offset))?;
         Ok(TrackReader {
             file,
@@ -850,9 +919,9 @@ pub struct SmfHeader {
 impl SmfHeader {
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let mut file = File::open(path)
+        let mut file = MidiSource::open(path)
             .with_context(|| format!("opening {}", path.display()))?;
-        let file_len = file.metadata()?.len();
+        let file_len = file.len()?;
 
         let mut hdr = [0u8; 14];
         file.read_exact(&mut hdr)
@@ -2039,6 +2108,37 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A file held in memory (Spiderweb's pieces) reads exactly as the same
+    /// bytes on disk, under a name that is not on disk; let go, it is gone.
+    #[test]
+    fn a_file_held_in_memory_reads_as_on_disk() {
+        let dir = std::env::temp_dir().join("kestrel_midi_in_memory");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("three.mid");
+        let tail: &[u8] = &[];
+        let bodies: Vec<Vec<u8>> =
+            (1..=3u64).map(|s| random_track(s * 0x9E37_79B9_7F4A_7C15, 12_000, tail)).collect();
+        raw_tracks_file(&path, &bodies);
+        let read_all = |s: &mut MidiStream| {
+            let mut v = Vec::new();
+            while let Some(e) = s.next() {
+                v.push(e);
+            }
+            v
+        };
+        let on_disk = read_all(&mut MidiStream::open(&path).unwrap());
+        let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+        let _ = std::fs::remove_file(&path);
+        let name = dir.join("never on disk.mid");
+        hold_in_memory(name.clone(), bytes.clone());
+        assert_eq!(midi_file_len(&name).unwrap(), bytes.len() as u64);
+        assert_eq!(SmfHeader::read(&name).unwrap().tracks.len(), 3);
+        assert_eq!(read_all(&mut MidiStream::open(&name).unwrap()), on_disk);
+        assert_eq!(read_all(&mut MidiStream::open_keys(&name, false, 0).unwrap()), on_disk);
+        let_go_in_memory(&name);
+        assert!(MidiStream::open(&name).is_err());
     }
 
     /// Trailing padding must not be walked eight bytes at a time. \[117\]

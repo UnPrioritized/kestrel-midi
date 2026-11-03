@@ -238,7 +238,7 @@ pub fn output_folder(out: &Path) -> &Path {
 /// Where a render's temporary files go: the temporary folder, or, without \[9\]
 pub fn filing_dir(midi: &Path, out: &Path, floor: u64) -> PathBuf {
     let temp = std::env::temp_dir();
-    let need = std::fs::metadata(midi).map_or(0, |m| store_bytes(m.len()));
+    let need = crate::midi::midi_file_len(midi).map_or(0, store_bytes);
     let folder = output_folder(out);
     match site(need, floor, fs4::available_space(&temp).ok(), fs4::available_space(folder).ok()) {
         Site::Output => {

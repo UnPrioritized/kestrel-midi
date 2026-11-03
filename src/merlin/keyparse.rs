@@ -469,7 +469,7 @@ impl Prepass {
     /// `scan_filed`, reporting to `watch` as it reads and stopping, with \[20\]
     pub fn scan_watched(path: &Path, cfg: &Config, dir: &Path, watch: Option<Arc<dyn Watch>>) -> Result<Self> {
         use crate::merlin::keystore::{store_bytes, Filing};
-        let need = std::fs::metadata(path).map_or(0, |m| store_bytes(m.len()));
+        let need = crate::midi::midi_file_len(path).map_or(0, store_bytes);
         let free = fs4::available_space(dir).unwrap_or(u64::MAX);
         if free < need.saturating_add(cfg.merlin_disk_floor) {
             log::warn!(
