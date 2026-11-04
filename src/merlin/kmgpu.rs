@@ -338,6 +338,7 @@ impl Grown {
     }
 }
 
+#[derive(Clone)]
 struct Pipes {
     transpose: wgpu::ComputePipeline,
     scatter: wgpu::ComputePipeline,
@@ -396,6 +397,8 @@ struct Window {
 }
 
 pub struct KmGpu {
+    /// (Spiderweb) `core_key`: the pool its device goes back to when it is dropped.
+    key: String,
     device: wgpu::Device,
     queue: wgpu::Queue,
     limits: wgpu::Limits,
@@ -504,8 +507,64 @@ fn grid(items: usize) -> (u32, u32) {
     (x, groups.div_ceil(x))
 }
 
+/// (Spiderweb) What a render keeps of the device when it ends, for the next one to take instead of opening the
+/// device and building its pipelines again: a host that renders many small pieces (Spiderweb's Rendered ahead)
+/// paid ~0.25 s of each ~1.5 s piece for it. Each render takes one to itself, so two renders side by side never
+/// share a queue's uniforms; nothing of a render's own (buffers, kernels, the window) is kept.
+struct Core {
+    key: String,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    limits: wgpu::Limits,
+    info: wgpu::AdapterInfo,
+    has_ts: bool,
+    f1: Fft,
+    f2: HashMap<usize, Fft>,
+    p: Pipes,
+}
+
+/// Cores kept, at most: as many as renders a host runs side by side.
+const IDLE_MOST: usize = 4;
+static IDLE: std::sync::Mutex<Vec<Core>> = std::sync::Mutex::new(Vec::new());
+
+/// What picks the device: renders asking for another one never take this one's core.
+fn core_key(cfg: &crate::config::Config) -> String {
+    format!("{:?}|{:?}|{}", cfg.gpu_adapter, cfg.gpu_backend, cfg.profile)
+}
+
+impl Drop for KmGpu {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let core = Core {
+            key: self.key.clone(),
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            limits: self.limits.clone(),
+            info: self.info.clone(),
+            has_ts: self.has_ts,
+            f1: self.f1.clone(),
+            f2: std::mem::take(&mut self.f2),
+            p: self.p.clone(),
+        };
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.len() < IDLE_MOST {
+            idle.push(core);
+        }
+    }
+}
+
 impl KmGpu {
     pub fn new(cfg: &crate::config::Config) -> Result<Self> {
+        let key = core_key(cfg);
+        let kept = {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            idle.iter().position(|c| c.key == key).map(|i| idle.swap_remove(i))
+        };
+        if let Some(c) = kept {
+            return Self::on_core(cfg, c);
+        }
         let (device, queue, info, limits, has_ts) = crate::gpu::open_device_info(cfg)?;
         let f1 = Fft::new(&device, &limits, N1, 256)?;
         let src = include_str!("../../shaders/kmconv.wgsl");
@@ -568,6 +627,12 @@ impl KmGpu {
             lc,
             lw,
         };
+        Self::on_core(cfg, Core { key, device, queue, limits, info, has_ts, f1, f2: HashMap::new(), p })
+    }
+
+    /// A render on a device already open with its pipelines built (`Core`); its own buffers new.
+    fn on_core(cfg: &crate::config::Config, c: Core) -> Result<Self> {
+        let Core { key, device, queue, limits, info, has_ts, f1, f2, p } = c;
         use wgpu::BufferUsages as U;
         let st = U::STORAGE | U::COPY_DST | U::COPY_SRC;
         let uni = |label| {
@@ -630,9 +695,10 @@ impl KmGpu {
             coef: None,
             on: None,
             f1,
-            f2: HashMap::new(),
+            f2,
             sizes: HashMap::new(),
             p,
+            key,
             device,
             queue,
             limits,
