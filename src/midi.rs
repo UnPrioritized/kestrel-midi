@@ -370,7 +370,16 @@ pub(crate) struct TrackReader {
     key_mask: u8,
     /// A tuning message being handed out. Checked once an event, which costs \[26\]
     burst: Option<Box<Burst>>,
+    /// (Spiderweb) `(key, n)` from a repeat mark (`REPEAT_MARK`): the next note event, if on `key`, stands for
+    /// `n` identical ones. Only merlin's key parser asks (`take_repeat`); everything else plays it once.
+    repeat: (u8, u32),
 }
+
+/// (Spiderweb) A repeat mark: FF 7F 08 "SWn" key n(4 bytes, big-endian), right before a note event that stands
+/// for `n` identical ones back to back. A host making pieces of a dense file for merlin sends a stack of
+/// identical notes once instead of thousands of times; merlin's pairing already holds them as one run with a
+/// count, so what it renders is the same.
+pub const REPEAT_MARK: &[u8; 3] = b"SWn";
 
 impl TrackReader {
     /// A reader over the `len` bytes of chunk at `offset`, pulling `window` \[27\]
@@ -393,7 +402,20 @@ impl TrackReader {
             fold_ports: false,
             key_mask: 0x7F,
             burst: None,
+            repeat: (0, 0),
         })
+    }
+
+    /// (Spiderweb) How many identical note events the one just read on `key` stands for: a repeat mark's count
+    /// when the mark named this key, else 1. Clears the mark either way.
+    #[inline]
+    pub(crate) fn take_repeat(&mut self, key: u8) -> u32 {
+        let (k, n) = std::mem::take(&mut self.repeat);
+        if n > 0 && k == key {
+            n
+        } else {
+            1
+        }
     }
 
     /// Bytes of the chunk not yet decoded: still on disk, or read into the \[28\]
@@ -428,6 +450,7 @@ impl TrackReader {
         self.ended = pos.ended;
         self.port_base = pos.port_base;
         self.burst = pos.burst;
+        self.repeat = (0, 0);
         Ok(())
     }
 
@@ -737,6 +760,16 @@ impl TrackReader {
                         let port = self.byte()?;
                         if !self.fold_ports {
                             self.port_base = (port % PORTS) << 4;
+                        }
+                        return Some(Event::Other);
+                    }
+                    if meta == 0x7F && len == 8 {
+                        let mut m = [0u8; 8];
+                        for b in m.iter_mut() {
+                            *b = self.byte()?;
+                        }
+                        if &m[..3] == REPEAT_MARK {
+                            self.repeat = (m[3] & self.key_mask, u32::from_be_bytes([m[4], m[5], m[6], m[7]]));
                         }
                         return Some(Event::Other);
                     }

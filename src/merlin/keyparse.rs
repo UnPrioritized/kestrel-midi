@@ -594,8 +594,8 @@ impl Prepass {
                         }
                         if let Some(f) = &mut filer {
                             match ev {
-                                Event::NoteOn { ch, key, vel } => f.note(key, Ev { tick, seq, ch, vel, count: 1 }),
-                                Event::NoteOff { ch, key } => f.note(key, Ev { tick, seq, ch, vel: 0, count: 1 }),
+                                Event::NoteOn { ch, key, vel } => f.note(key, Ev { tick, seq, ch, vel, count: r.take_repeat(key) }),
+                                Event::NoteOff { ch, key } => f.note(key, Ev { tick, seq, ch, vel: 0, count: r.take_repeat(key) }),
                                 _ => {}
                             }
                         }
@@ -1185,17 +1185,18 @@ impl Worker {
                         continue;
                     }
                 };
+                let n = tp.reader.take_repeat(key);
                 let sub = sub_of[key as usize & 127];
                 if sub == NONE {
                     continue;
                 }
                 // [45]
                 let (buf, ok) = (&mut buf[sub as usize], &mut self.fold_ok[sub as usize]);
-                if let Some(last) = buf.last_mut().filter(|l| *ok && l.at.tick == tick && l.at.track == tp.track && l.ch == ch && l.key == key && l.vel == vel && l.count < u32::MAX) {
-                    last.count += 1;
+                if let Some(last) = buf.last_mut().filter(|l| *ok && l.at.tick == tick && l.at.track == tp.track && l.ch == ch && l.key == key && l.vel == vel && l.count.checked_add(n).is_some()) {
+                    last.count += n;
                     continue;
                 }
-                buf.push(NoteEv { at, ch, key, vel, count: 1 });
+                buf.push(NoteEv { at, ch, key, vel, count: n });
                 *ok = true;
             }
         }
