@@ -405,7 +405,8 @@ pub fn glide_unpack(g: u16) -> (i32, u8) {
 /// One event the glide scan walks: its place, and its order in its track.
 #[derive(Clone, Copy)]
 enum GlideEv {
-    Note { ch: u8, key: u8 },
+    /// `n`: a repeat mark's copies (1 without).
+    Note { ch: u8, key: u8, n: u32 },
     Cc { ch: u8, num: u8, val: u8 },
     Reset { ch: u8 },
 }
@@ -469,7 +470,7 @@ impl Glides {
                     }
                     let at = Place { tick: r.tick, track: track as u32, seq };
                     let g = match ev {
-                        Event::NoteOn { ch, key, vel } if vel > 0 => need[ch as usize].then_some(GlideEv::Note { ch, key: key & 127 }),
+                        Event::NoteOn { ch, key, vel } if vel > 0 => need[ch as usize].then(|| GlideEv::Note { ch, key: key & 127, n: r.take_repeat(key) }),
                         Event::NoteOn { .. } | Event::NoteOff { .. } => None,
                         _ => {
                             let g = match ctl_of(&ev) {
@@ -507,7 +508,7 @@ impl Glides {
                     _ => name[ch as usize] = val,
                 },
                 GlideEv::Reset { ch } => on[ch as usize] = false,
-                GlideEv::Note { ch, key } => {
+                GlideEv::Note { ch, key, n: copies } => {
                     let c = ch as usize;
                     let slot = (c * KEYS + key as usize) as u16;
                     if here.0 != p {
@@ -516,7 +517,8 @@ impl Glides {
                     }
                     let occ = here.1.entry(slot).or_insert(0);
                     let n = *occ;
-                    *occ += 1;
+                    // (copies past the first are struck from this same key: no glide)
+                    *occ += copies;
                     let from = if name[c] != 0 {
                         name[c]
                     } else if on[c] {
@@ -981,8 +983,8 @@ impl Prepass {
                         }
                         if let Some(f) = &mut filer {
                             match ev {
-                                Event::NoteOn { ch, key, vel } => f.note(key, Ev { tick, seq, ch, vel, count: 1 }),
-                                Event::NoteOff { ch, key } => f.note(key, Ev { tick, seq, ch, vel: 0, count: 1 }),
+                                Event::NoteOn { ch, key, vel } => f.note(key, Ev { tick, seq, ch, vel, count: r.take_repeat(key) }),
+                                Event::NoteOff { ch, key } => f.note(key, Ev { tick, seq, ch, vel: 0, count: r.take_repeat(key) }),
                                 _ => {}
                             }
                         }
@@ -2099,17 +2101,18 @@ impl Worker {
                         continue;
                     }
                 };
+                let n = tp.reader.take_repeat(key);
                 let sub = sub_of[key as usize & 127];
                 if sub == NONE {
                     continue;
                 }
                 // [87]
                 let (buf, ok) = (&mut buf[sub as usize], &mut self.fold_ok[sub as usize]);
-                if let Some(last) = buf.last_mut().filter(|l| *ok && l.at.tick == tick && l.at.track == tp.track && l.ch == ch && l.key == key && l.vel == vel && l.count < u32::MAX) {
-                    last.count += 1;
+                if let Some(last) = buf.last_mut().filter(|l| *ok && l.at.tick == tick && l.at.track == tp.track && l.ch == ch && l.key == key && l.vel == vel && l.count.checked_add(n).is_some()) {
+                    last.count += n;
                     continue;
                 }
-                buf.push(NoteEv { at, ch, key, vel, count: 1 });
+                buf.push(NoteEv { at, ch, key, vel, count: n });
                 *ok = true;
             }
         }

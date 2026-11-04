@@ -389,8 +389,9 @@ impl TrackFiler<'_> {
         let Filer { keys, touched } = &mut *self.f;
         let b = &mut keys[k];
         match b.pend {
-            Some(p) if p.tick == e.tick && p.seq == e.seq && p.ch == e.ch && p.vel == e.vel && p.count < u32::MAX => {
-                b.pend = Some(Ev { count: p.count + 1, ..p });
+            // (Spiderweb: e.count, not 1: a repeat mark's event stands for that many)
+            Some(p) if p.tick == e.tick && p.seq == e.seq && p.ch == e.ch && p.vel == e.vel && p.count.checked_add(e.count).is_some() => {
+                b.pend = Some(Ev { count: p.count + e.count, ..p });
                 return;
             }
             Some(p) => b.commit(self.sh, k, self.track, &p),
