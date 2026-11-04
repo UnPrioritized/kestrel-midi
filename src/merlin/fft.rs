@@ -10,6 +10,7 @@ use wgpu::util::DeviceExt;
 /// A complex sample, matching WGSL's `vec2<f32>`.
 pub type C32 = [f32; 2];
 
+#[derive(Clone)]
 pub struct Fft {
     n: usize,
     forward: wgpu::ComputePipeline,
