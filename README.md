@@ -4,7 +4,7 @@
 > Mozilla Public License 2.0 and [Spiderweb](https://github.com/UnPrioritized/Spiderweb) ships it inside its
 > playback. Kestrel is by [thtstickyboi](https://github.com/thtstickyboi/kestrel-midi); the live playing interface
 > is by [mbms](https://github.com/mbms0/kestrel-midi). This branch is Kestrel 1.4.0 with mbms's three changes
-> (live interface, 32-bit build fix, device fix for running inside another program) moved onto it, plus four
+> (live interface, 32-bit build fix, device fix for running inside another program) moved onto it, plus seven
 > small changes for Spiderweb's playback:
 >
 > - **A voice cap a live host can move while it plays** (`70bcd11`): Spiderweb lowers or raises the voice limit
@@ -15,6 +15,16 @@
 >   a moment when a setting changes, instead of reading them from disk again.
 > - **A MIDI file held in memory** (`096a37c`): Spiderweb makes short pieces of a song ahead of its play line
 >   and hands them to Kestrel / Merlin as bytes, never writing them to disk.
+> - **Merlin keeps its opened device between renders** (`c9e8821`): when many small pieces are rendered one after
+>   another, the graphics device and Merlin's pipelines are reused instead of set up again for each piece (about
+>   0.25 s saved per piece). The sound is bit-identical.
+> - **A repeat mark for stacks of identical notes in Merlin** (`18cbbc6`): a meta event `FF 7F 08 "SWn"` + key
+>   right before a note event makes Merlin read that event as n identical ones, so a dense piece doesn't have to
+>   write every copy out (one piece held 253 million note-ons, only 402 thousand of them different). The render
+>   is bit-identical; other readers play the event once, and only Merlin pieces carry the marks.
+> - **A tempo clock that starts mid-song** (`547e634`): a piece cut from the middle of a song can start its tempo
+>   clock with the rounding carried over from the song's start (`Config::tempo_seed`, BASSMIDI timing only), so
+>   every note lands on the same frame as in a render of the whole song.
 >
 > Everything else is Kestrel as it is upstream. The rest of this README is Kestrel's own.
 
