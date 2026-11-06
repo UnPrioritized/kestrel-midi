@@ -957,7 +957,7 @@ impl Driver {
             s.set_threads(workers);
             s
         });
-        let clock = TempoClock::with_timing(stream.division(), cfg.sample_rate, cfg.timing());
+        let clock = TempoClock::with_timing(stream.division(), cfg.sample_rate, cfg.timing()).seed(cfg.tempo_seed);
         let hold_frame = stream.end_frame(cfg.sample_rate, cfg.timing());
         let preview_memo = PreviewMemo::new(&bank, cfg.max_layers as usize);
 
