@@ -616,7 +616,7 @@ impl Prepass {
         // [23]
         ctls.par_sort_unstable_by_key(|c| c.at);
         marks.sort_unstable_by_key(|c| c.at);
-        let clock0 = TempoClock::with_timing(header.division, cfg.sample_rate, cfg.tempo_timing);
+        let clock0 = TempoClock::with_timing(header.division, cfg.sample_rate, cfg.tempo_timing).seed(cfg.tempo_seed);
         let song_frames = last_tick.map_or(0, |t| {
             let mut c = clock0.clone();
             for m in &marks {
@@ -1345,7 +1345,7 @@ fn extract_core<S: Send, F: Fn(&mut S, Note) + Sync>(
             workers.last_mut().expect("pushed").tracks.push(tp);
         }
     }
-    let clock0 = TempoClock::with_timing(pre.header.division, cfg.sample_rate, cfg.tempo_timing);
+    let clock0 = TempoClock::with_timing(pre.header.division, cfg.sample_rate, cfg.tempo_timing).seed(cfg.tempo_seed);
     let chans = crate::merlin::keyrec::Channels::new(bank, cfg);
     let mut states: Vec<Option<S>> = sub_keys.iter().map(|k| par.map(|(make, _)| make(k))).collect();
     let mut subs: Vec<(Pairing, TempoClock)> = sub_keys.into_iter().map(|k| (Pairing::new(k, chans.clone(), pre.cuts.clone()), clock0.clone())).collect();

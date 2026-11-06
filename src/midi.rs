@@ -1549,6 +1549,17 @@ impl TempoClock {
         Ok(())
     }
 
+    /// (Spiderweb) Start with `overshoot` ticks carried over, as a clock that ran from the song's start has it
+    /// where a piece cut from the song begins (`Config::tempo_seed`; BASSMIDI timing only, 0 = as new).
+    pub fn seed(mut self, overshoot: f64) -> Self {
+        if self.timing == TempoTiming::Bassmidi && overshoot > 0.0 && overshoot.is_finite() {
+            self.overshoot = overshoot;
+            self.overshoot_frames = self.overshoot * self.num as f64 / self.den as f64;
+            self.memo = None;
+        }
+        self
+    }
+
     /// Apply a tempo change at `tick`, which must not be earlier than the last.
     pub fn set_tempo(&mut self, tick: u64, us_per_qn: u32) {
         if matches!(self.division, Division::Smpte { .. }) {

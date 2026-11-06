@@ -174,6 +174,9 @@ pub struct Config {
     pub note_grid: bool,
     /// How a tempo change moves the clock: BASSMIDI's file player (the \[26\]
     pub tempo_timing: crate::midi::TempoTiming,
+    /// (Spiderweb) What the tempo clock starts with carried over, in ticks (`TempoClock::seed`): a piece cut
+    /// from the middle of a song then puts every note on the frame a render of the whole song has it on. 0 = none.
+    pub tempo_seed: f64,
     /// Play the file as the 31-EDO template writes it: note keys read as \[27\]
     pub edo31: bool,
     /// A tuning that gives every key a pitch of its own: see `tuning`. `None` is \[28\]
@@ -387,6 +390,7 @@ impl Default for Config {
             min_velocity: 0,
             note_grid: false,
             tempo_timing: crate::midi::TempoTiming::Bassmidi,
+            tempo_seed: 0.0,
             edo31: false,
             tuning: None,
             mts_notes: false,
