@@ -768,6 +768,8 @@ pub struct Note {
     pub preset: u32,
     pub gain_on: [f32; 2],
     pub bend: u32,
+    /// The key's scale tuning alone (`Strike::tune`): its pitch when the channel's warp takes over.
+    pub tune: u32,
     pub sound: [u8; 5],
     /// The channel's gain at the release, which the release tail is fired at.
     pub gain_off: [f32; 2],
@@ -847,7 +849,7 @@ impl Pairing {
         let s = Self::slot(ch, key);
         self.on[s] = self.on[s].wrapping_add(n);
         self.note_ons += n as u64;
-        let at = self.chans.strike(ch);
+        let at = self.chans.strike(ch, key);
         let same = |r: &Run| r.start == frame && r.vel == vel && r.at == at;
         let q = &mut self.open[s];
         match q.back_mut() {
@@ -875,7 +877,7 @@ impl Pairing {
         while n > 0 {
             let Some(r) = q.front_mut() else { break };
             let k = n.min(r.count);
-            let note = Note { start: r.start, end: frame.max(r.start), slot: s as u32, vel: r.vel, count: k, preset: r.at.preset, gain_on: r.at.gain, bend: r.at.bend, sound: r.at.sound, gain_off, cut, cut_at };
+            let note = Note { start: r.start, end: frame.max(r.start), slot: s as u32, vel: r.vel, count: k, preset: r.at.preset, gain_on: r.at.gain, bend: r.at.bend, tune: r.at.tune, sound: r.at.sound, gain_off, cut, cut_at };
             // [32]
             match &mut self.out[s] {
                 Some(o) if Note { count: o.count, ..note } == *o && o.count.checked_add(k).is_some() => o.count += k,

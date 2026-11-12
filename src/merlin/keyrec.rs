@@ -56,6 +56,12 @@ pub struct Channels {
     rpn_sel: [u16; CHANNELS],
     /// The pitch as `Driver::refresh_bend` publishes it: `fixed::bend_factor` \[3\]
     bend_raw: [u32; CHANNELS],
+    /// The semitones `bend_raw` was made from (a tuned key's cents go on top of them in `strike`).
+    bend_semis: [f64; CHANNELS],
+    /// Scale/octave tuning (`Event::Tune`) per channel x pitch class, in 1/2048 cents: `Driver`'s `tune`.
+    tune: Vec<i32>,
+    /// `Config::edo31`: the template's lane tunings put back on a reset, as `Driver` does.
+    edo31: bool,
     cc_sound: [[u8; 5]; CHANNELS],
     porta_on: [bool; CHANNELS],
     porta_note: [u8; CHANNELS],
@@ -99,6 +105,9 @@ impl Channels {
             fine_tune_raw: [8192; CHANNELS],
             rpn_sel: [0; CHANNELS],
             bend_raw: [crate::fixed::BEND_ONE; CHANNELS],
+            bend_semis: [0.0; CHANNELS],
+            tune: vec![0; CHANNELS * 12],
+            edo31: cfg.edo31,
             cc_sound: [[64; 5]; CHANNELS],
             porta_on: [false; CHANNELS],
             porta_note: [0; CHANNELS],
@@ -114,7 +123,24 @@ impl Channels {
             c.refresh_preset(bank, ch, 0);
             c.refresh_gain(ch);
         }
+        if c.edo31 {
+            c.tune_lanes();
+        }
         c
+    }
+
+    /// `Driver::tune_lanes`: the 31-EDO template's three lane tunings on every port.
+    fn tune_lanes(&mut self) {
+        for msg in crate::edo31::TUNING {
+            let m = crate::mts::parse(&msg).expect("the built-in tuning is a scale/octave message");
+            for port in 0..crate::midi::PORTS as usize {
+                for c in (0..16usize).filter(|&c| m.channels >> c & 1 != 0) {
+                    for (pc, &u) in m.units.iter().enumerate() {
+                        self.tune[(port * 16 + c) * 12 + pc] = u;
+                    }
+                }
+            }
+        }
     }
 
     fn refresh_preset(&mut self, bank: &Bank, ch: usize, program: u8) {
@@ -148,6 +174,7 @@ impl Channels {
     /// `Driver::refresh_bend`, to the bit.
     fn refresh_bend(&mut self, c: usize) {
         let semitones = (self.bend_val[c] as f64 / 8192.0) * self.bend_range[c] + self.coarse_tune[c] + self.fine_tune[c] / 100.0;
+        self.bend_semis[c] = semitones;
         self.bend_raw[c] = crate::fixed::bend_factor(semitones);
     }
 
@@ -267,18 +294,26 @@ impl Channels {
                         self.refresh_preset(bank, c, self.program[c]);
                     }
                 }
+                // (as `Driver`: the scale tuning goes, the template's lanes come back)
+                self.tune.fill(0);
+                if self.edo31 {
+                    self.tune_lanes();
+                }
             }
             Event::PitchBend { ch, val } => {
                 self.bend_val[ch as usize] = val;
                 self.refresh_bend(ch as usize);
             }
-            Event::Tune { .. } | Event::KeyTune { .. } => self.flags |= unsupported::TUNE,
+            // (scale/octave tuning: a note takes its pitch class's at its strike, as `Driver::tune_note` does;
+            // single-key / bulk tuning tables are still not built)
+            Event::Tune { ch, pc, units } => self.tune[ch as usize * 12 + pc as usize % 12] = units,
+            Event::KeyTune { .. } => self.flags |= unsupported::TUNE,
             _ => {}
         }
     }
 
     /// The channel as a note struck now takes it, and whatever it asks for \[4\]
-    pub fn strike(&mut self, ch: u8) -> Strike {
+    pub fn strike(&mut self, ch: u8, key: u8) -> Strike {
         let c = ch as usize;
         if self.porta_on[c] || self.porta_note[c] != 0 {
             self.flags |= unsupported::PORTA;
@@ -288,7 +323,15 @@ impl Channels {
         }
         // A CC84 is spent by the note it names a source for.
         self.porta_note[c] = 0;
-        Strike { preset: self.preset[c], gain: self.gain[c], bend: self.bend_raw[c], sound: self.cc_sound[c] }
+        // (a tuned pitch class: its cents on top of the channel's pitch, as `Driver::tune_note` adds them to the note)
+        let units = self.tune[c * 12 + key as usize % 12];
+        let (bend, tune) = if units == 0 {
+            (self.bend_raw[c], crate::fixed::BEND_ONE)
+        } else {
+            let cents = crate::mts::cents(units) as f64 / 100.0;
+            (crate::fixed::bend_factor(self.bend_semis[c] + cents), crate::fixed::bend_factor(cents))
+        };
+        Strike { preset: self.preset[c], gain: self.gain[c], bend, tune, sound: self.cc_sound[c] }
     }
 
     /// `fixed::bend_factor` of the channel's pitch now, `BEND_ONE` at rest.
@@ -309,6 +352,9 @@ pub struct Strike {
     pub gain: [f32; 2],
     /// `fixed::bend_factor` of the channel's pitch, `BEND_ONE` at rest.
     pub bend: u32,
+    /// `fixed::bend_factor` of the key's scale tuning alone, `BEND_ONE` untuned: what stays when the channel's
+    /// bend moves under the note (its warp then carries the channel's pitch).
+    pub tune: u32,
     /// CC71-75 as they stand, raw.
     pub sound: [u8; 5],
 }
