@@ -3192,7 +3192,8 @@ fn parse_group(pre: &crate::merlin::keyparse::Prepass, cfg: &Config, bank: &Bank
             n.release_cc = n.sound[1];
         }
         let moved = clock.filter(|w| {
-            let plain = Note { bend: crate::fixed::BEND_ONE, ..n };
+            // (a tuned key keeps its own cents; the warp carries the channel's bend)
+            let plain = Note { bend: n.tune, ..n };
             let tail = sounds.entry(sound_of(&plain, 0)).or_insert_with(|| build(&plain, 0)).iter().map(|l| l.2).max().unwrap_or(0);
             let moved = w.moves(n.start, n.end + tail + cfg.steal_fade_frames as u64);
             if moved {

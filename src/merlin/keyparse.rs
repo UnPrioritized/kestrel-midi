@@ -1336,6 +1336,8 @@ pub struct Note {
     pub preset: u32,
     pub gain_on: [f32; 2],
     pub bend: u32,
+    /// The key's scale tuning alone (`Strike::tune`): its pitch when the channel's warp takes over.
+    pub tune: u32,
     pub sound: [u8; 5],
     /// The channel's gain at the release, which the release tail is fired at.
     pub gain_off: [f32; 2],
@@ -1413,7 +1415,7 @@ impl ByTrack {
         for (i, &k) in keys.iter().enumerate() {
             at[k as usize & 127] = i as u32;
         }
-        let rest = Strike { preset: 0, gain: [0.0; 2], bend: 0, sound: [0; 5], glide: 0 };
+        let rest = Strike { preset: 0, gain: [0.0; 2], bend: 0, tune: 0, sound: [0; 5], glide: 0 };
         let nil = Node { run: Run { start: 0, vel: 0, count: 0, at: rest }, track: 0, seq: 0, prev: NIL, next: NIL, next_own: NIL };
         Self {
             offs_only,
@@ -1632,7 +1634,7 @@ impl Pairing {
         let s = Self::slot(ch, key);
         self.on[s] = self.on[s].wrapping_add(n);
         self.note_ons += n as u64;
-        let at = self.chans.strike(ch);
+        let at = self.chans.strike(ch, key);
         if self.glides.is_empty() {
             self.open_run(s, frame, vel, n, at, place.track);
             return;
@@ -1701,7 +1703,7 @@ impl Pairing {
         let c = s / KEYS;
         let gain_off = self.chans.gain(c as u8);
         let cut_at = if cut { u64::MAX } else { self.cuts[c].get(self.cuts_seen[c] as usize).copied().unwrap_or(u64::MAX) };
-        let note = Note { start: r.start, end: frame.max(r.start), slot: s as u32, vel: r.vel, count: r.count, preset: r.at.preset, gain_on: r.at.gain, bend: r.at.bend, sound: r.at.sound, gain_off, glide: r.at.glide, release_cc: self.chans.sound(c as u8)[1], cut, cut_at };
+        let note = Note { start: r.start, end: frame.max(r.start), slot: s as u32, vel: r.vel, count: r.count, preset: r.at.preset, gain_on: r.at.gain, bend: r.at.bend, tune: r.at.tune, sound: r.at.sound, gain_off, glide: r.at.glide, release_cc: self.chans.sound(c as u8)[1], cut, cut_at };
         self.copies += r.count as u64;
         if let Some(b) = &mut self.by_track {
             let out = &mut b.out[s];
