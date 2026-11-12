@@ -4,7 +4,7 @@
 > Mozilla Public License 2.0 and [Spiderweb](https://github.com/UnPrioritized/Spiderweb) ships it inside its
 > playback. Kestrel is by [thtstickyboi](https://github.com/thtstickyboi/kestrel-midi); the live playing interface
 > is by [mbms](https://github.com/mbms0/kestrel-midi). This branch is Kestrel 1.4.0 with mbms's three changes
-> (live interface, 32-bit build fix, device fix for running inside another program) moved onto it, plus seven
+> (live interface, 32-bit build fix, device fix for running inside another program) moved onto it, plus eight
 > small changes for Spiderweb's playback:
 >
 > - **A voice cap a live host can move while it plays** (`70bcd11`): Spiderweb lowers or raises the voice limit
@@ -25,6 +25,11 @@
 > - **A tempo clock that starts mid-song** (`547e634`): a piece cut from the middle of a song can start its tempo
 >   clock with the rounding carried over from the song's start (`Config::tempo_seed`, BASSMIDI timing only), so
 >   every note lands on the same frame as in a render of the whole song.
+> - **Scale/octave tuning per note in Merlin** (`ab58df8`): Merlin no longer leaves out a channel's 12 note-name
+>   tunings (MIDI Tuning Standard scale/octave messages); each note takes its note name's tuning at its note-on,
+>   as Kestrel's exact engine does, and keeps it while a pitch bend moves under it. Spiderweb's 31-EDO playback
+>   retunes channels this way. Measured the same pitch as the exact engine (within 0.1 cents); songs without tuning render
+>   bit-identical and just as fast.
 >
 > Everything else is Kestrel as it is upstream. The rest of this README is Kestrel's own.
 
