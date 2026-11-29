@@ -527,6 +527,16 @@ struct Core {
 const IDLE_MOST: usize = 4;
 static IDLE: std::sync::Mutex<Vec<Core>> = std::sync::Mutex::new(Vec::new());
 
+/// (Spiderweb) Every kept core let go: the host is done rendering for now (its song closed), so the devices and the
+/// driver's memory they hold go back. A render running now keeps its own and may still leave it here when it ends.
+/// Returns how many were let go.
+pub fn drop_idle() -> usize {
+    let cores = std::mem::take(&mut *IDLE.lock().unwrap_or_else(|e| e.into_inner()));
+    let n = cores.len();
+    drop(cores); // (outside the lock: closing a device can take a moment)
+    n
+}
+
 /// What picks the device: renders asking for another one never take this one's core.
 fn core_key(cfg: &crate::config::Config) -> String {
     format!("{:?}|{:?}|{}", cfg.gpu_adapter, cfg.gpu_backend, cfg.profile)
