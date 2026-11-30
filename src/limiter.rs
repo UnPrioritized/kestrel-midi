@@ -36,6 +36,9 @@ pub struct Limiter {
     pub reduce_high_pitch: bool,
     velocity_thresh: f64,
     first_sample: bool,
+    /// Spiderweb: both sides turned down together, by the louder side's follower. Off (the port as it is) = each
+    /// side by its own, so a busy stereo mix drifts left and right.
+    pub linked: bool,
 }
 
 impl Limiter {
@@ -52,6 +55,7 @@ impl Limiter {
             reduce_high_pitch: false,
             velocity_thresh: 1.0,
             first_sample: true,
+            linked: false,
         }
     }
 
@@ -75,6 +79,7 @@ impl Limiter {
             reduce_high_pitch: _,
             velocity_thresh: _,
             first_sample,
+            linked: _,
         } = self;
         e.f64(*loudness_l);
         e.f64(*loudness_r);
@@ -122,8 +127,14 @@ impl Limiter {
                 self.loudness_r = self.min_thresh;
             }
 
-            let mut l = in_l / (self.loudness_l * self.strength + 2.0 * (1.0 - self.strength)) / 2.0;
-            let mut r = in_r / (self.loudness_r * self.strength + 2.0 * (1.0 - self.strength)) / 2.0;
+            let (gl, gr) = if self.linked {
+                let m = self.loudness_l.max(self.loudness_r);
+                (m, m)
+            } else {
+                (self.loudness_l, self.loudness_r)
+            };
+            let mut l = in_l / (gl * self.strength + 2.0 * (1.0 - self.strength)) / 2.0;
+            let mut r = in_r / (gr * self.strength + 2.0 * (1.0 - self.strength)) / 2.0;
 
             if !self.first_sample {
                 let dl = (in_l - l).abs();
@@ -179,7 +190,7 @@ pub struct OutputStage {
 impl OutputStage {
     pub fn new(cfg: &crate::config::Config) -> Self {
         OutputStage {
-            limiter: Limiter::new(cfg.sample_rate),
+            limiter: Limiter { linked: cfg.omni_linked, ..Limiter::new(cfg.sample_rate) },
             brickwall: Brickwall::new(
                 cfg.sample_rate,
                 cfg.limiter_ceiling(),
