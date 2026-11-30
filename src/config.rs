@@ -255,6 +255,8 @@ pub struct Config {
 
     // [56]
     pub clamp_output: bool,
+    /// Spiderweb: the omni limiter turns both sides down together (off = each on its own, as OmniConverter's).
+    pub omni_linked: bool,
 
     /// Ramp channel gain across a gate tile instead of stepping it. \[57\]
     pub gain_ramp: bool,
@@ -435,6 +437,7 @@ impl Default for Config {
             pool_part_bytes: 0,
 
             clamp_output: true,
+            omni_linked: false,
             gain_ramp: true,
             filter_ramp: true,
             lfo_enabled: true,
