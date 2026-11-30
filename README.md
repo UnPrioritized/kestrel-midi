@@ -4,7 +4,7 @@
 > Mozilla Public License 2.0 and [Spiderweb](https://github.com/UnPrioritized/Spiderweb) ships it inside its
 > playback. Kestrel is by [thtstickyboi](https://github.com/thtstickyboi/kestrel-midi); the live playing interface
 > is by [mbms](https://github.com/mbms0/kestrel-midi). This branch is Kestrel 1.4.0 with mbms's three changes
-> (live interface, 32-bit build fix, device fix for running inside another program) moved onto it, plus eight
+> (live interface, 32-bit build fix, device fix for running inside another program) moved onto it, plus nine
 > small changes for Spiderweb's playback:
 >
 > - **A voice cap a live host can move while it plays** (`70bcd11`): Spiderweb lowers or raises the voice limit
@@ -17,7 +17,8 @@
 >   and hands them to Kestrel / Merlin as bytes, never writing them to disk.
 > - **Merlin keeps its opened device between renders** (`c9e8821`): when many small pieces are rendered one after
 >   another, the graphics device and Merlin's pipelines are reused instead of set up again for each piece (about
->   0.25 s saved per piece). The sound is bit-identical.
+>   0.25 s saved per piece). The sound is bit-identical. A host can let the kept devices go again
+>   (`merlin::kmgpu::drop_idle`, `1e9549c`) when its song closes, giving back the driver memory they hold.
 > - **A repeat mark for stacks of identical notes in Merlin** (`18cbbc6`): a meta event `FF 7F 08 "SWn"` + key
 >   right before a note event makes Merlin read that event as n identical ones, so a dense piece doesn't have to
 >   write every copy out (one piece held 253 million note-ons, only 402 thousand of them different). The render
@@ -30,6 +31,10 @@
 >   as Kestrel's exact engine does, and keeps it while a pitch bend moves under it. Spiderweb's 31-EDO playback
 >   retunes channels this way. Measured the same pitch as the exact engine (within 0.1 cents); songs without tuning render
 >   bit-identical and just as fast.
+> - **The omni limiter's two sides turned down together, as an option** (`92a8481`): `Config::omni_linked`, off by
+>   default (the port as it is, the same as OmniConverter's). The port follows each side's loudness on its own, so a
+>   busy stereo mix drifts left and right (measured: about 1.3 dB, up to 3.5 dB); on, both sides are divided by the
+>   louder side's follower. Off renders exactly as before.
 >
 > Everything else is Kestrel as it is upstream. The rest of this README is Kestrel's own.
 
