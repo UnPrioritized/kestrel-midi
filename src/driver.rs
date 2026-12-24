@@ -1019,7 +1019,7 @@ impl Driver {
             lsb_volume: [0; CHANNELS],
             lsb_pan: [0; CHANNELS],
             lsb_expression: [0; CHANNELS],
-            lfo_phase: [0.0; CHANNELS],
+            lfo_phase: std::array::from_fn(|c| cfg.lfo_phase.as_ref().and_then(|p| p.get(c)).map_or(0.0, |p| p.fract())),
             porta_on: [false; CHANNELS],
             porta_time: [0; CHANNELS],
             porta_note: [0; CHANNELS],

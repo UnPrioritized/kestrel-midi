@@ -188,6 +188,9 @@ pub struct Config {
     /// (Spiderweb) What the tempo clock starts with carried over, in ticks (`TempoClock::seed`): a piece cut
     /// from the middle of a song then puts every note on the frame a render of the whole song has it on. 0 = none.
     pub tempo_seed: f64,
+    /// (Spiderweb) Where in its swing (0..1) each channel's LFO (vibrato, tremolo) starts: a piece cut from the middle
+    /// of a song gives where a render of the whole song has it by then. None = each at the start of its swing.
+    pub lfo_phase: Option<std::sync::Arc<[f64]>>,
     /// Play the file as the 31-EDO template writes it: note keys read as \[31\]
     pub edo31: bool,
     /// A tuning that gives every key a pitch of its own: see `tuning`. `None` is \[32\]
@@ -436,6 +439,7 @@ impl Default for Config {
             tempo_timing: crate::midi::TempoTiming::Bassmidi,
             rts: None,
             tempo_seed: 0.0,
+            lfo_phase: None,
             edo31: false,
             tuning: None,
             mts_notes: false,

@@ -243,6 +243,8 @@ pub struct Lfo {
     tile_seconds: f64,
     /// The last frame worth a value: past the stream's end by what a tail may \[17\]
     end: u64,
+    /// `Config::lfo_phase`.
+    from: f64,
     /// Each change of the controls: its frame, vibrato in cents, tremolo \[18\]
     at: Vec<(u64, f64, f64, f64)>,
 }
@@ -260,7 +262,7 @@ impl Lfo {
 
     /// Every tile `k` to the end: `(k, vibrato cents, tremolo depth, sin of \[19\]
     pub fn tiles(&self) -> impl Iterator<Item = (u64, f64, f64, f64)> + '_ {
-        let (mut phase, mut i) = (0f64, 0usize);
+        let (mut phase, mut i) = (self.from, 0usize);
         (0..=self.end / self.tile).map(move |k| {
             let at = k * self.tile;
             while i + 1 < self.at.len() && self.at[i + 1].0 <= at {
@@ -1231,7 +1233,7 @@ impl Prepass {
         let mut out: Vec<Lfo> = (0..CHANNELS)
             .map(|ch| {
                 let (v, t, r) = chans.lfo(ch as u8);
-                Lfo { tile, tile_seconds: tile as f64 / cfg.sample_rate as f64, end, at: vec![(0, v, t, r)] }
+                Lfo { tile, tile_seconds: tile as f64 / cfg.sample_rate as f64, end, from: cfg.lfo_phase.as_ref().and_then(|p| p.get(ch)).map_or(0.0, |p| p.fract()), at: vec![(0, v, t, r)] }
             })
             .collect();
         for c in &self.marks {
