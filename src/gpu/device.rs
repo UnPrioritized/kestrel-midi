@@ -17,6 +17,8 @@ pub(crate) fn parse_backends(name: &str) -> Option<wgpu::Backends> {
         "vulkan" | "vk" => Some(wgpu::Backends::VULKAN),
         "dx12" | "d3d12" => Some(wgpu::Backends::DX12),
         "metal" => Some(wgpu::Backends::METAL),
+        // Every backend of this build by one name, for a host that passes it on.
+        "primary" | "no-gl" => Some(wgpu::Backends::PRIMARY),
         "all" => Some(wgpu::Backends::all()),
         _ => None,
     }
@@ -555,7 +557,8 @@ pub fn survey(cfg: &Config) -> Result<Survey> {
             .ok_or_else(|| anyhow::anyhow!("unknown gpu backend {b:?}"))?,
         None => wgpu::Backends::all(),
     };
-    let listing = super::listing::list(wgpu::Backends::all());
+    // Only the backends asked for.
+    let listing = super::listing::list(backends);
     let mut found = listing.adapters;
     found.sort_by_key(|i| rank(i.device_type, i.backend));
     let default = default_of(&found, backends, cfg.gpu_adapter.as_deref());
