@@ -1,5 +1,50 @@
 # Kestrel
 
+> **This is Spiderweb's copy of Kestrel** (branch `spiderweb`), kept public because Kestrel is under the
+> Mozilla Public License 2.0 and [Spiderweb](https://github.com/UnPrioritized/Spiderweb) ships it inside its
+> playback. Kestrel is by [thtstickyboi](https://github.com/thtstickyboi/kestrel-midi); the live playing interface
+> is by [mbms](https://github.com/mbms0/kestrel-midi). This branch is Kestrel 1.5.0 with mbms's
+> live interface and 32-bit build fix moved onto it, plus the small changes below for Spiderweb's playback, one
+> commit each. (mbms's fix that kept OpenGL away from the host program is mostly gone: Kestrel 1.5.0 itself has no
+> OpenGL any more. What is left of it: Kestrel looks only at the graphics backends a host asks for.)
+>
+> - **A voice cap a live host can move while it plays**: Spiderweb lowers or raises the voice limit
+>   during a song when the graphics card falls behind, without restarting the synth.
+> - **A loudness factor on live note-ons**: when Spiderweb sends one note-on for several identical
+>   notes stacked on the same key, the note sounds as loud as the whole stack would.
+> - **Bank can be cloned**: lets Spiderweb keep soundfonts loaded and open a new synth on them in
+>   a moment when a setting changes, instead of reading them from disk again.
+> - **A MIDI file held in memory**: Spiderweb makes short pieces of a song ahead of its play line
+>   and hands them to Kestrel / Merlin as bytes, never writing them to disk.
+> - **Merlin keeps its opened device between renders**: when many small pieces are rendered one after
+>   another, the graphics device and Merlin's pipelines are reused instead of set up again for each piece (about
+>   0.25 s saved per piece). The sound is bit-identical. A host can let the kept devices go again
+>   (`merlin::kmgpu::drop_idle`) when its song closes, giving back the driver memory they hold.
+> - **A repeat mark for stacks of identical notes in Merlin**: a meta event `FF 7F 08 "SWn"` + key
+>   right before a note event makes Merlin read that event as n identical ones, so a dense piece doesn't have to
+>   write every copy out (one piece held 253 million note-ons, only 402 thousand of them different). The render
+>   is bit-identical; other readers play the event once, and only Merlin pieces carry the marks.
+> - **A tempo clock that starts mid-song**: a piece cut from the middle of a song can start its tempo
+>   clock with the rounding carried over from the song's start (`Config::tempo_seed`, BASSMIDI timing only), so
+>   every note lands on the same frame as in a render of the whole song.
+> - **Scale/octave tuning per note in Merlin**: Merlin no longer leaves out a channel's 12 note-name
+>   tunings (MIDI Tuning Standard scale/octave messages); each note takes its note name's tuning at its note-on,
+>   as Kestrel's exact engine does, and keeps it while a pitch bend moves under it. Spiderweb's 31-EDO playback
+>   retunes channels this way. Measured the same pitch as the exact engine (within 0.1 cents); songs without tuning render
+>   bit-identical and just as fast.
+> - **The omni limiter's two sides turned down together, as an option**: `Config::omni_linked`, off by
+>   default (the port as it is, the same as OmniConverter's). The port follows each side's loudness on its own, so a
+>   busy stereo mix drifts left and right (measured: about 1.3 dB, up to 3.5 dB); on, both sides are divided by the
+>   louder side's follower. Off renders exactly as before.
+> - **Vibrato and tremolo that start mid-swing**: a piece cut from the middle of a song can start each channel's LFO
+>   where a render of the whole song has it by then (`Config::lfo_phase`), in both engines, so the wobble runs on
+>   across the pieces instead of starting over in each.
+> - **A bending channel's read-back list made once in Merlin**: every key of a channel that bends reads its sound back
+>   through the same list of short stretches; it was made again for each key. Kept for the whole render now (256 MB for
+>   all lists at most): a file packed with bends rendered in 12.8 s instead of 17.3 s. The sound is bit-identical.
+>
+> Everything else is Kestrel as it is upstream. The rest of this README is Kestrel's own.
+
 '*experimental*'
 
 A GPU-accelerated SoundFont/SFZ synthesizer for Black MIDI.
