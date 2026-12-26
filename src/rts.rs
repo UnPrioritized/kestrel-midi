@@ -27,11 +27,14 @@ pub struct Settings {
     pub seed: u64,
     /// Hitches a minute, on average.
     pub hitches: f64,
+    /// (Spiderweb) The song frame the file's first frame is: a piece cut from the middle of a song then gets the
+    /// boundaries a render of the whole song has there. 0 = the file is the whole song.
+    pub origin: u64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { hz: HZ_DEFAULT, tolerance: TOLERANCE_DEFAULT, seed: 0, hitches: 0.0 }
+        Settings { hz: HZ_DEFAULT, tolerance: TOLERANCE_DEFAULT, seed: 0, hitches: 0.0, origin: 0 }
     }
 }
 
@@ -63,6 +66,8 @@ pub struct Player {
     hitch: f64,
     /// `HITCH_SECS` in video frames.
     hitch_len: (f64, f64),
+    /// `Settings::origin`.
+    origin: u64,
 }
 
 /// What a draw is for, so that two at one index are unrelated.
@@ -83,6 +88,7 @@ impl Player {
             slow: off / 2.0 / 2.0 * WOBBLE as f64,
             hitch: s.hitches / 60.0 / s.hz,
             hitch_len: (HITCH_SECS.0 * s.hz, HITCH_SECS.1 * s.hz),
+            origin: s.origin,
         }
     }
 
@@ -119,6 +125,7 @@ impl Player {
 
     /// The audio frame an event due at `frame` is delivered on: the first \[4\]
     pub fn deliver(&self, frame: u64) -> u64 {
+        let frame = frame + self.origin;
         if frame == 0 {
             return 0;
         }
@@ -130,7 +137,7 @@ impl Player {
         while let Some(end) = self.hitched(i) {
             i = end;
         }
-        self.boundary(i)
+        self.boundary(i) - self.origin
     }
 }
 
@@ -152,7 +159,7 @@ mod tests {
             (1000.0, 50.0, 4, 120.0),
             (24.0, 200.0, 5, 120.0),
         ]
-        .map(|(hz, tolerance, seed, hitches)| Settings { hz, tolerance, seed, hitches })
+        .map(|(hz, tolerance, seed, hitches)| Settings { hz, tolerance, seed, hitches, origin: 0 })
     }
 
     /// A frame's length varies by the tolerance in all and by no more, and the \[6\]
@@ -212,6 +219,20 @@ mod tests {
         };
         let same = at(3).iter().zip(at(4)).filter(|(a, b)| **a == *b).count();
         assert!(same < 50, "{same} of 1000 boundaries are the same under two seeds");
+    }
+
+    /// (Spiderweb) A piece cut from the middle of a song delivers every event where the whole song does.
+    #[test]
+    fn a_piece_keeps_the_songs_boundaries() {
+        for s in settings() {
+            let whole = Player::new(&s, RATE);
+            for origin in [1, 8_192, 48_000 * 600] {
+                let piece = Player::new(&Settings { origin, ..s }, RATE);
+                for frame in (0..200_000).step_by(37) {
+                    assert_eq!(piece.deliver(frame) + origin, whole.deliver(frame + origin), "{s:?}: {origin} + {frame}");
+                }
+            }
+        }
     }
 
     #[test]
