@@ -45,6 +45,9 @@
 > - **Realtime simulation that carries on across pieces**: a piece cut from the middle of a song can say where in the
 >   song it starts (`rts::Settings::origin`), so its events wait for the same video frames as in a render of the
 >   whole song instead of the pattern starting over in each piece.
+> - **An SF2's samples reserved at the size they end up at**: room was reserved for the samples at their own rates, then
+>   filled with converted ones; a 44.1 kHz soundfont at 48 kHz outgrew it and kept up to twice the memory it needs
+>   (a 342 MB piano: 684 MB reserved, now 372 MB). The sound is bit-identical.
 >
 > Everything else is Kestrel as it is upstream. The rest of this README is Kestrel's own.
 
