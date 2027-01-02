@@ -838,9 +838,40 @@ pub fn velocity_atten_cb(vel: u8, veltrack: f32) -> f32 {
 }
 
 impl Bank {
+    /// A copy of everything but the samples.
+    pub fn without_pool(&self) -> Bank {
+        Bank {
+            pool: Vec::new(),
+            pool_rate: self.pool_rate,
+            samples: self.samples.clone(),
+            regions: self.regions.clone(),
+            params: self.params.clone(),
+            menv: self.menv.clone(),
+            menv_factors: self.menv_factors.clone(),
+            menv_factor_half: self.menv_factor_half,
+            menv_log2: self.menv_log2.clone(),
+            presets: self.presets.clone(),
+            index: self.index.clone(),
+            name: self.name.clone(),
+            uses_lfo: self.uses_lfo,
+            uses_lfo_volume: self.uses_lfo_volume,
+            uses_lfo_pitch: self.uses_lfo_pitch,
+            uses_rand: self.uses_rand,
+            uses_mod_env: self.uses_mod_env,
+            gain_table: self.gain_table.clone(),
+            delay_frames: self.delay_frames.clone(),
+            key_ok: self.key_ok.clone(),
+        }
+    }
+
     /// Layer `other` on top of this bank. \[87\]
-    pub fn merge(&mut self, mut other: Bank) {
+    pub fn merge(&mut self, other: Bank) {
         let pool_off = self.pool.len() as u32;
+        self.merge_at(other, pool_off)
+    }
+
+    /// `merge`, `other`'s samples counted from `pool_off`: for pools kept apart from their banks.
+    pub fn merge_at(&mut self, mut other: Bank, pool_off: u32) {
         let sample_off = self.samples.len() as u32;
         let region_off = self.regions.len() as u32;
 

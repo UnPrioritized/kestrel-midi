@@ -57,6 +57,20 @@ pub fn load_layered(paths: &[PathBuf], programs: Option<&str>, cfg: &Config) -> 
     stack(bank, rest.len(), rest.iter().map(|p| load_bank(p, cfg)), programs, cfg)
 }
 
+/// Layer loaded banks in order, their samples left with them: for `GpuShared::new_from`, given their pools.
+pub fn stack_apart(banks: &[&Bank], cfg: &Config) -> Result<Bank> {
+    let mut bank = banks[0].without_pool();
+    let mut frames = banks[0].pool.len() as u64;
+    for top in &banks[1..] {
+        crate::bank::check_pool_frames(frames + top.pool.len() as u64, bank.pool_rate, "these soundfonts together")?;
+        bank.merge_at(top.without_pool(), frames as u32);
+        frames += top.pool.len() as u64;
+    }
+    bank.build_params(cfg);
+    bank.finish();
+    Ok(bank)
+}
+
 /// Layer banks that are already loaded, or that `rest` loads as it is pulled. \[4\]
 pub fn stack(
     mut bank: Bank,

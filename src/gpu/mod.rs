@@ -316,6 +316,43 @@ fn upload_in_pieces(
     Ok(())
 }
 
+/// `n` frames of `pools` laid end to end, from frame `from` on; silence past their end.
+fn gather(pools: &[&[i16]], from: usize, n: usize, out: &mut Vec<i16>) {
+    out.clear();
+    let mut skip = from;
+    for p in pools {
+        let lo = skip.min(p.len());
+        let hi = p.len().min(lo + n - out.len());
+        out.extend_from_slice(&p[lo..hi]);
+        skip -= lo;
+    }
+    out.resize(n, 0);
+}
+
+/// Frames `first..first + count` of `pools` laid end to end into `buf`, silence past their end.
+fn upload_pools(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    buf: &wgpu::Buffer,
+    pools: &[&[i16]],
+    first: usize,
+    count: usize,
+) -> Result<()> {
+    if let Some(all) = pools.first().and_then(|p| p.get(first..first + count)) {
+        return upload_in_pieces(device, queue, buf, 0, bytemuck::cast_slice(all));  // in the first pool: no copy
+    }
+    const PIECE: usize = 32 << 20;
+    let mut piece: Vec<i16> = Vec::with_capacity(PIECE.min(count));
+    let mut done = 0;
+    while done < count {
+        let n = PIECE.min(count - done);
+        gather(pools, first + done, n, &mut piece);
+        upload_in_pieces(device, queue, buf, done as u64 * 2, bytemuck::cast_slice(&piece))?;
+        done += n;
+    }
+    Ok(())
+}
+
 fn shader_source(body: &str, cfg: &Config, bank: &Bank) -> String {
     let mut s = substitute(include_str!("../../shaders/common.wgsl"), cfg, bank);
     s.push('\n');
@@ -683,11 +720,33 @@ impl GpuShared {
         Self::on_device(cfg, bank, phase, device, queue, adapter_info, limits, has_timestamps)
     }
 
+    /// `new`, the samples taken from `pools` end to end (`bank.pool` empty).
+    pub fn new_from(cfg: &Config, bank: &Bank, pools: &[&[i16]], phase: &crate::phase::PhaseBank) -> Result<Self> {
+        cfg.validate()?;
+        let (device, queue, adapter_info, limits, has_timestamps) = device::create(cfg)?;
+        Self::on_device_from(cfg, bank, pools, phase, device, queue, adapter_info, limits, has_timestamps)
+    }
+
     /// `new` on a device that is already open: merlin opens one for its own \[66\]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_device(
         cfg: &Config,
         bank: &Bank,
+        phase: &crate::phase::PhaseBank,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_info: wgpu::AdapterInfo,
+        limits: wgpu::Limits,
+        has_timestamps: bool,
+    ) -> Result<Self> {
+        Self::on_device_from(cfg, bank, &[&bank.pool], phase, device, queue, adapter_info, limits, has_timestamps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_device_from(
+        cfg: &Config,
+        bank: &Bank,
+        pools: &[&[i16]],
         phase: &crate::phase::PhaseBank,
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -719,9 +778,8 @@ impl GpuShared {
         } else { None };
 
         // [68]
-        let pool = &bank.pool;
-        let even = pool.len() / 2 * 2;
-        let pool_words = pool.len().div_ceil(2).max(1) as u64;
+        let pool_len: usize = pools.iter().map(|p| p.len()).sum();
+        let pool_words = pool_len.div_ceil(2).max(1) as u64;
         let parts = pool_parts(
             pool_words,
             bank.pool_rate,
@@ -743,7 +801,6 @@ impl GpuShared {
             );
         }
         let part_bytes = parts.words_each as u64 * 4;
-        let bytes: &[u8] = bytemuck::cast_slice(&pool[..even]);
         // [69]
         device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let mut pool_bufs = Vec::with_capacity(parts.count as usize);
@@ -758,10 +815,8 @@ impl GpuShared {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            // Both ends are whole words: a part is, and so is the even length.
-            let (lo, hi) = ((start as usize).min(bytes.len()), ((start + size) as usize).min(bytes.len()));
             if uploaded.is_ok() {
-                uploaded = upload_in_pieces(&device, &queue, &buf, 0, &bytes[lo..hi]);
+                uploaded = upload_pools(&device, &queue, &buf, pools, (start / 2) as usize, (size / 2) as usize);
             }
             pool_bufs.push(buf);
         }
@@ -773,12 +828,6 @@ impl GpuShared {
             );
         }
         uploaded?;
-        if even < pool.len() {
-            // [70]
-            let at = even as u64 * 2;
-            let k = at / part_bytes;
-            queue.write_buffer(&pool_bufs[k as usize], at - k * part_bytes, bytemuck::cast_slice(&[pool[even], 0]));
-        }
 
         Ok(GpuShared {
             device,
@@ -789,7 +838,7 @@ impl GpuShared {
             pool_bufs,
             pool_parts: parts,
             pool_words: pool_words as u32,
-            pool_bytes: pool.len() as u64 * 2,
+            pool_bytes: pool_len as u64 * 2,
             phase_buf,
             concurrent: false,
         })
@@ -2756,6 +2805,21 @@ impl GpuSynth {
 #[cfg(test)]
 mod tests {
     use super::{gates_capacity, pool_budget_for, pool_parts, pool_wgsl, PoolParts, POOL_BUDGET_FLOOR, POOL_PARTS_MAX};
+
+    /// Pools kept apart come out as the one they would make, wherever a piece is cut; odd lengths and empty ones too.
+    #[test]
+    fn pools_kept_apart_are_gathered_as_one() {
+        let (a, b, c) = ([1i16, 2, 3], [4i16], [5i16, 6, 7, 8, 9]);
+        let pools: [&[i16]; 4] = [&a, &[], &b, &c];
+        let whole = [1i16, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0];
+        let mut out = Vec::new();
+        for from in 0..whole.len() {
+            for n in 0..=whole.len() - from {
+                super::gather(&pools, from, n, &mut out);
+                assert_eq!(out, whole[from..from + n], "{n} from {from}");
+            }
+        }
+    }
 
     /// The reduce pass's two shapes (`shaders/reduce.wgsl`) on partials a render \[152\]
     #[test]
