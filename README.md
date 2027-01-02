@@ -48,6 +48,9 @@
 > - **An SF2's samples reserved at the size they end up at**: room was reserved for the samples at their own rates, then
 >   filled with converted ones; a 44.1 kHz soundfont at 48 kHz outgrew it and kept up to twice the memory it needs
 >   (a 342 MB piano: 684 MB reserved, now 372 MB). The sound is bit-identical.
+> - **Loaded soundfonts stacked without a joined copy of their samples** (`session::stack_apart`,
+>   `GpuShared::new_from`): a host that keeps its soundfonts loaded sends their samples to the card one after another
+>   (three pianos, 1.3 GB of samples: 4.4 GB at most while loading, now 2.9 GB). The sound is bit-identical.
 >
 > Everything else is Kestrel as it is upstream. The rest of this README is Kestrel's own.
 
